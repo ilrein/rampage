@@ -1,0 +1,102 @@
+/// Which zones are up, and where. Every server tells every other about itself about once a second,
+/// so there is no directory server to lose. A zone that falls silent drops out by itself.
+///
+/// The directory is only a phone book. If it is wrong a player waits at a gate or is redirected
+/// twice, but who owns a character is the store's business alone.
+namespace cluster
+
+/// What a zone says about itself. `addr` is where players connect, which needn't be where the
+/// servers talk to each other.
+@derive(Copy, Eq, Show)
+pub struct ZoneInfo {
+    zone: u32,
+    addr: std.sys.SocketAddr,
+    players: u32 = 0,
+    capacity: u32 = 0,
+}
+
+pub fn ZoneInfo.is_full(z: ZoneInfo) -> bool { z.players >= z.capacity }
+
+@derive(Copy)
+priv struct Listing {
+    info: ZoneInfo,
+    /// The sender's clock, which only ever goes up, so an old datagram can't be replayed.
+    stamp: u64,
+    /// Our own clock.
+    heard_ns: u64,
+}
+
+pub struct Directory {
+    priv key: std.crypto.SipKey,
+    priv silence_ns: u64,
+    priv zones: Map<u32, Listing>,
+}
+
+priv const BEAT_TAG: u8 = 65
+priv const BEAT_BYTES: u64 = 48
+
+/// All servers of one world share `key`: 16 random bytes that nobody else may have. A zone is taken
+/// to be down after `silence_ns` without a word from it.
+pub fn Directory.new(key: [u8; 16], silence_ns: u64) -> Directory {
+    Directory { key: std.crypto.SipKey.from_bytes(key), silence_ns, zones: Map.new() }
+}
+
+/// Writes the datagram that announces `z`. `stamp` must rise with every one, across restarts too:
+/// use the wall clock.
+pub fn Directory.encode(d: Directory, z: ZoneInfo, stamp: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_byte(BEAT_TAG)
+    out.push_u32_le(z.zone)
+    out.push_u32_le(z.players)
+    out.push_u32_le(z.capacity)
+    out.push_u64_le(stamp)
+    match z.addr {
+        .V4 { ip, port } => {
+            out.push_byte(4)
+            out.push_u16_le(port)
+            out.push_u64_le(ip.bits().to_u64())
+            out.push_u64_le(0)
+        }
+        .V6 { ip, port, .. } => {
+            out.push_byte(6)
+            out.push_u16_le(port)
+            out.push_u64_le(ip.hi)
+            out.push_u64_le(ip.lo)
+        }
+    }
+    out.push_u64_le(d.key.hash24(out))
+}
+
+/// Takes in one datagram from another server. Answers whether it was genuine and new.
+pub fn Directory.hear(mut d: Directory, datagram: [u8], now_ns: u64) -> bool {
+    if datagram.len() != BEAT_BYTES || datagram[0] != BEAT_TAG { return false }
+    let signed = BEAT_BYTES - 8
+    if std.bytes.load_u64_le(datagram, signed) != d.key.hash24(datagram[0..signed]) { return false }
+    let port = std.bytes.load_u16_le(datagram, 22)
+    let hi = std.bytes.load_u64_le(datagram, 24)
+    let lo = std.bytes.load_u64_le(datagram, 32)
+    let addr = if datagram[21] == 4 {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(hi.to_u32()), port)
+    } else {
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi, lo }, port)
+    }
+    let info = ZoneInfo {
+        zone: std.bytes.load_u32_le(datagram, 1),
+        addr,
+        players: std.bytes.load_u32_le(datagram, 5),
+        capacity: std.bytes.load_u32_le(datagram, 9),
+    }
+    let stamp = std.bytes.load_u64_le(datagram, 13)
+    if d.zones.lookup(info.zone) is .Some(known) {
+        if stamp <= known.stamp { return false }
+    }
+    d.zones.insert(info.zone, Listing { info, stamp, heard_ns: now_ns })
+    true
+}
+
+/// The zone, if it is up.
+pub fn Directory.find(d: Directory, zone: u32, now_ns: u64) -> Option<ZoneInfo> {
+    let .Some(l) = d.zones.lookup(zone) else { return .None }
+    if now_ns.saturating_sub(l.heard_ns) > d.silence_ns { return .None }
+    .Some(l.info)
+}

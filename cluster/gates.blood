@@ -1,0 +1,44 @@
+/// Where one zone ends and another begins. The atlas is fixed when the servers start, and every
+/// server has the same one.
+namespace cluster
+
+/// A rectangle in zone `from` that leads to a point in zone `to`. Its edges belong to it.
+/// Positions are in millimetres.
+@derive(Copy, Eq, Show)
+pub struct Gate {
+    from: u32,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    to: u32,
+    to_x: i32,
+    to_y: i32,
+}
+
+pub fn Gate.covers(g: Gate, zone: u32, x: i32, y: i32) -> bool {
+    g.from == zone && g.min_x <= x && x <= g.max_x && g.min_y <= y && y <= g.max_y
+}
+
+/// The gate at this index covers nothing, leads to its own zone, or drops players inside another
+/// gate, which would bounce them on at once.
+@derive(Copy, Eq, Show)
+pub struct BadGate { index: u64 }
+
+pub struct Atlas { priv gates: Vec<Gate> }
+
+pub fn Atlas.new(gates: [Gate]) -> Atlas fails { BadGate } {
+    for i in 0..gates.len() {
+        let g = gates[i]
+        if g.min_x > g.max_x || g.min_y > g.max_y || g.from == g.to { fail BadGate { index: i } }
+        for other in gates {
+            if other.covers(g.to, g.to_x, g.to_y) { fail BadGate { index: i } }
+        }
+    }
+    Atlas { gates: gates.to_vec() }
+}
+
+pub fn Atlas.gate_at(a: Atlas, zone: u32, x: i32, y: i32) -> Option<Gate> {
+    for g in a.gates { if g.covers(zone, x, y) { return .Some(g) } }
+    .None
+}

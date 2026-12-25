@@ -1,0 +1,284 @@
+/// The proof behind "never in two zones, never in none": every order in which two zones and a flaky
+/// store can act on one character, walked exhaustively. The steps run the real `Roster`, not a
+/// description of it.
+namespace cluster
+
+/// One write to the character's record.
+@derive(Copy, Eq, Hash, Show)
+priv struct Row { version: u64, zone: u32, holder: u64, value: u8 }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Fault {
+    Fine,
+    /// The request never reached the store.
+    Lost,
+    /// The store did it, but the answer never came back.
+    Unanswered,
+    /// The request is still on its way and may be carried out at any later time.
+    Late,
+}
+
+@derive(Eq, Hash)
+priv struct Disk { row: Row, late: Vec<Row> }
+
+/// Store versions only matter compared with the record's, so every state is shifted to have the
+/// record at this one. That makes the number of states finite.
+priv const NOW: u64 = 8
+
+priv struct Script { disk: Disk, calls: u64, fault_at: u64, fault: Fault }
+priv linear struct Scripted { state: std.sync.Mutex<Script> }
+priv fn scripted_free(move s: Scripted) {
+    let Scripted { state } = move s
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+priv fn Scripted.new(move disk: Disk, fault_at: u64, fault: Fault) -> Scripted {
+    Scripted { state: std.sync.Mutex.new<Script>(Script { disk: move disk, calls: 0, fault_at, fault }) }
+}
+
+priv service Probe { fn disk() -> Disk }
+
+/// A store for one character that fails once, on call number `fault_at`.
+priv layer FaultyStore(move disk: Disk, fault_at: u64, fault: Fault): store.Store, Probe {
+    let s: Scripted = Scripted.new(move disk, fault_at, fault)
+    defer scripted_free(move s)
+
+    fn load(_character: u64) -> Option<store.Saved> fails { store.Unavailable } {
+        std.sync.Mutex.with(s.state) { mut t => script_load(mut t)? }
+    }
+    fn save(batch: [store.Save]) fails { store.Stale, store.Unavailable } {
+        std.sync.Mutex.with(s.state) { mut t => script_save(mut t, batch)? }
+    }
+    fn disk() -> Disk { std.sync.Mutex.with(s.state) { mut t => t.disk.clone() } }
+}
+
+priv fn next_fault(mut t: Script) -> Fault {
+    t.calls += 1
+    if t.calls == t.fault_at { t.fault } else { .Fine }
+}
+
+priv fn script_load(mut t: Script) -> Option<store.Saved> fails { store.Unavailable } {
+    if next_fault(mut t) != Fault.Fine { fail store.Unavailable {} }
+    let r = t.disk.row
+    let record = Record { zone: r.zone, holder: r.holder, x: 0, y: 0, data: [r.value] }
+    .Some(store.Saved { version: r.version, data: record.encode() })
+}
+
+priv fn script_save(mut t: Script, batch: [store.Save]) fails { store.Stale, store.Unavailable } {
+    let s = batch[0]
+    let .Some(r) = Record.decode(s.data) else { return }
+    let row = Row { version: s.version, zone: r.zone, holder: r.holder, value: r.data[0] }
+    let fault = next_fault(mut t)
+    if fault == Fault.Late { t.disk.late.push(row) }
+    if fault is .Late | .Lost { fail store.Unavailable {} }
+    let fresh = row.version == t.disk.row.version + 1
+    if fresh { t.disk.row = row }
+    if fault == Fault.Unanswered { fail store.Unavailable {} }
+    if !fresh { fail store.Stale { character: 1 } }
+}
+
+/// One server process and what it knows about the character.
+@derive(Copy, Eq, Hash, Show)
+priv struct Process {
+    zone: u32,
+    holder: u64,
+    held: bool = false,
+    version: u64 = 0,
+    /// The zone it is being sent to while the outcome is unknown.
+    leaving: Option<u32> = .None,
+    /// The game state in memory: a count of the things the player achieved.
+    value: u8 = 0,
+    crashed: bool = false,
+}
+
+@derive(Eq, Hash)
+priv struct State {
+    disk: Disk,
+    procs: Vec<Process>,
+    /// The highest count a player was told is saved.
+    promised: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Op { Arrive, Play, Save, Send { zone: u32 }, Settle, Crash, Land { late: u64 } }
+
+@derive(Copy, Eq, Show)
+priv struct Act { who: u64, op: Op, fault_at: u64 = 0, fault: Fault = .Fine }
+
+@derive(Copy)
+priv struct Handoff {
+    /// Two processes both believe they are zone 1, as when a stalled one is replaced and wakes up.
+    twins: bool = false,
+    /// A deliberate bug: let the player move again when a handoff went unanswered.
+    careless: bool = false,
+}
+
+priv const MAX_VALUE: u8 = 2
+
+priv fn wake(p: Process) -> Roster {
+    let held: Map<u64, Held> = Map.new()
+    if p.held {
+        let leaving: Option<Vec<u8>> = match p.leaving {
+            .Some(zone) => .Some(Record { zone, holder: 0, x: 0, y: 0, data: [p.value] }.encode())
+            .None => .None
+        }
+        held.insert(1, Held { version: p.version, leaving: move leaving })
+    }
+    Roster { zone: p.zone, holder: p.holder, held: move held }
+}
+
+/// Runs one operation of the real roster against the scripted store.
+priv fn run(s: State, a: Act, careless: bool) -> State {
+    let p = s.procs[a.who]
+    let r = wake(p)
+    let promised = s.promised
+    let me = Character { id: 1, data: [p.value] }
+    let disk = provide { FaultyStore(s.disk.clone(), a.fault_at, a.fault) } {
+        match a.op {
+            .Arrive => {
+                if r.arrive(1) is .Here { character } { p.value = character.data[0] }
+            }
+            .Save => {
+                if r.save([me]) is .Stored { promised = std.num.max(promised, p.value) }
+            }
+            // With one process per zone, a player who is gone left with everything they had.
+            .Send { zone } => {
+                if r.send(me, zone) is .Gone && s.procs.len() == 2 { promised = std.num.max(promised, p.value) }
+            }
+            .Settle => {
+                if r.settle(1) is .Gone && s.procs.len() == 2 { promised = std.num.max(promised, p.value) }
+            }
+            _ => {}
+        }
+        Probe.disk()
+    }
+    p.held = false
+    p.version = 0
+    p.leaving = .None
+    if r.held.get_view(1) is .Some(h) {
+        p.held = true
+        p.version = h.version
+        if h.leaving is .Some(data) && !careless { p.leaving = Record.decode(data).map { move d => d.zone } }
+    }
+    if !p.held { p.value = 0 }
+    let procs = s.procs.clone()
+    procs[a.who] = p
+    normal(State { disk: move disk, procs: move procs, promised })
+}
+
+/// Shifts versions so the record is at `NOW`, and forgets late writes that can no longer succeed.
+priv fn normal(move s: State) -> State {
+    let at = s.disk.row.version
+    s.disk.row.version = NOW
+    s.disk.late.retain { l => l.version == at + 1 }
+    for l in mut s.disk.late { l.version = NOW + 1 }
+    // Behind is behind: the store refuses the write whether it is one version late or ten.
+    for p in mut s.procs { p.version = if !p.held { 0 } else if p.version == at { NOW } else { NOW - 1 } }
+    s
+}
+
+impl verify.Model<State, Act> for Handoff {
+    fn init(m: Self, mut out: Vec<State>) {
+        let procs: Vec<Process> = [Process { zone: 1, holder: 11 }, Process { zone: 2, holder: 21 }]
+        if m.twins { procs.push(Process { zone: 1, holder: 31 }) }
+        out.push(State {
+            disk: Disk { row: Row { version: NOW, zone: 1, holder: 0, value: 0 }, late: [] },
+            procs: move procs,
+            promised: 0,
+        })
+    }
+
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for late in 0..s.disk.late.len() { out.push(Act { who: 0, op: .Land { late } }) }
+        for who in 0..s.procs.len() {
+            let p = s.procs[who]
+            let plays = p.held && p.leaving is .None
+            if plays && p.value < MAX_VALUE { out.push(Act { who, op: .Play }) }
+            if !p.crashed && !m.twins { out.push(Act { who, op: .Crash }) }
+            let ops: Vec<Op> = if plays { [.Save, .Send { zone: 1 }, .Send { zone: 2 }] }
+                else if p.held { [.Settle] } else { [.Arrive] }
+            for op in ops {
+                out.push(Act { who, op })
+                for fault_at in 1u64..=4 {
+                    out.push(Act { who, op, fault_at, fault: .Lost })
+                    out.push(Act { who, op, fault_at, fault: .Unanswered })
+                    if s.disk.late.len() < 2 { out.push(Act { who, op, fault_at, fault: .Late }) }
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        match a.op {
+            .Land { late } => {
+                let next = s.clone()
+                let row = next.disk.late[late]
+                // The other late write, if there is one, was for the same version and is dead now.
+                next.disk.late.clear()
+                next.disk.row = row
+                .Some(normal(move next))
+            }
+            .Play => {
+                let next = s.clone()
+                next.procs[a.who].value += 1
+                .Some(move next)
+            }
+            .Crash => {
+                let next = s.clone()
+                let p = next.procs[a.who]
+                next.procs[a.who] = Process { zone: p.zone, holder: p.holder + 1, crashed: true }
+                .Some(move next)
+            }
+            _ => .Some(run(s, a, m.careless))
+        }
+    }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let row = s.disk.row
+        let playing: u64 = 0
+        let writers: u64 = 0
+        for p in s.procs {
+            if !p.held || p.leaving is .Some(_) { continue }
+            playing += 1
+            if p.version == NOW {
+                writers += 1
+                if row.holder != p.holder || row.zone != p.zone { broken.push(verify.FailureId.invariant("check", .Custom("plays a character the record gives to another"))) }
+            }
+            if !m.twins && p.value < s.promised { broken.push(verify.FailureId.invariant("check", .Custom("player lost saved progress"))) }
+        }
+        if !m.twins && playing > 1 { broken.push(verify.FailureId.invariant("check", .Custom("in two zones"))) }
+        if writers > 1 { broken.push(verify.FailureId.invariant("check", .Custom("two zones can save"))) }
+        if row.value < s.promised { broken.push(verify.FailureId.invariant("check", .Custom("store lost saved progress"))) }
+        if !can_come_back(s) { broken.push(verify.FailureId.invariant("check", .Custom("in no zone"))) }
+    }
+}
+
+impl verify.Named<Act> for Handoff {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+/// Once the store answers again, the zone the record names can always take the player in.
+priv fn can_come_back(s: State) -> bool {
+    let now = State { disk: s.disk.clone(), procs: s.procs.clone(), promised: s.promised }
+    for who in 0..now.procs.len() {
+        if now.procs[who].leaving is .Some(_) { now = run(now, Act { who, op: .Settle }, false) }
+    }
+    for who in 0..now.procs.len() {
+        if now.procs[who].zone != now.disk.row.zone { continue }
+        if !now.procs[who].held { now = run(now, Act { who, op: .Arrive }, false) }
+        return now.procs[who].held && now.procs[who].leaving is .None
+    }
+    false
+}
+
+test "a character is always in exactly one zone, whatever fails" {
+    let _ = verify.spec<Handoff, State, Act>(Handoff {}).explore(verify.ExploreOptions {})
+}
+
+test "a server that was replaced and wakes up can't overwrite its successor" {
+    let _ = verify.spec<Handoff, State, Act>(Handoff { twins: true }).explore(verify.ExploreOptions {})
+}
+
+test "the model notices a player who moves on during an unanswered handoff" {
+    let found = verify.spec<Handoff, State, Act>(Handoff { careless: true }).try_explore(verify.ExploreOptions {})
+    found.verdict.assert_violated()
+}

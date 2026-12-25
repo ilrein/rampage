@@ -1,0 +1,34 @@
+/// A store that forgets everything when its `provide` ends, for tests and for trying things out.
+namespace store
+
+pub layer Memory: Store {
+    let records: Records = Records.new()
+    defer records_free(move records)
+
+    fn load(character: u64) -> Option<Saved> { std.sync.Mutex.with(records.all) { mut all => all.lookup(character) } }
+    fn save(batch: [Save]) fails { Stale } { std.sync.Mutex.with(records.all) { mut all => write_all(mut all, batch)? } }
+}
+
+priv linear struct Records { all: std.sync.Mutex<Map<u64, Saved>> }
+
+priv fn Records.new() -> Records { Records { all: std.sync.Mutex.new<Map<u64, Saved>>(Map.new()) } }
+
+priv fn records_free(move records: Records) {
+    let Records { all } = move records
+    let _ = std.sync.Mutex.into_inner(move all)
+}
+
+priv fn write_all(mut all: Map<u64, Saved>, batch: [Save]) fails { Stale } {
+    // Checked on the side first: a batch may write one character several times.
+    let versions: Map<u64, u64> = Map.new()
+    for s in batch {
+        let stored = versions.lookup(s.character) ?? version_of(all, s.character)
+        if s.version == 0 || s.version - 1 != stored { fail Stale { character: s.character } }
+        versions.insert(s.character, s.version)
+    }
+    for s in batch { all.insert(s.character, Saved { version: s.version, data: s.data.clone() }) }
+}
+
+priv fn version_of(all: Map<u64, Saved>, character: u64) -> u64 {
+    match all.get_view(character) { .Some(r) => r.version, .None => 0 }
+}

@@ -1,0 +1,7 @@
+/// `store`: where characters are kept between sessions. `Store` is the interface; its layers keep
+/// characters in memory (for tests) or in a SQL database, and `Saver` writes them off the game's tick.
+Package {
+    name: "store"
+    version: "0.1.0"
+    caps: []
+}

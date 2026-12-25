@@ -1,0 +1,49 @@
+/// What the store keeps for one character. The zone is part of it, so a single write both saves the
+/// character and says where it is. There is no second place that could disagree.
+namespace cluster
+
+/// A character as a zone knows it. `data` is the game's own and Rampage never looks inside.
+@derive(Eq, Show)
+pub struct Character {
+    id: u64,
+    /// Millimetres from the corner of the zone it is in.
+    x: i32 = 0,
+    y: i32 = 0,
+    data: Vec<u8> = [],
+}
+
+@derive(Eq, Show)
+pub struct Record {
+    zone: u32,
+    /// The `Roster` playing this character now, or 0 when nobody is.
+    holder: u64,
+    x: i32,
+    y: i32,
+    data: Vec<u8>,
+}
+
+priv const RECORD_FORMAT: u8 = 1
+priv const RECORD_HEADER: u64 = 21
+
+pub fn Record.encode(r: Record) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(RECORD_HEADER + r.data.len())
+    out.push_byte(RECORD_FORMAT)
+    out.push_u32_le(r.zone)
+    out.push_u64_le(r.holder)
+    out.push_u32_le(r.x.to_u32())
+    out.push_u32_le(r.y.to_u32())
+    out.push_bytes(r.data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `None` for bytes this version of Rampage didn't write.
+pub fn Record.decode(d: [u8]) -> Option<Record> {
+    if d.len() < RECORD_HEADER || d[0] != RECORD_FORMAT { return .None }
+    .Some(Record {
+        zone: std.bytes.load_u32_le(d, 1),
+        holder: std.bytes.load_u64_le(d, 5),
+        x: std.bytes.load_i32_le(d, 13),
+        y: std.bytes.load_i32_le(d, 17),
+        data: d[RECORD_HEADER..d.len()].to_vec(),
+    })
+}

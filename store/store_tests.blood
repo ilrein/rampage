@@ -1,0 +1,51 @@
+namespace store.tests
+
+priv fn row(character: u64, version: u64, text: str) -> store.Save {
+    store.Save { character, version, data: std.bytes.of_str(text) }
+}
+
+priv fn holds(character: u64, version: u64, text: str) -> bool needs { store.Store } fails { store.Unavailable } {
+    store.Store.load(character)? == .Some(store.Saved { version, data: std.bytes.of_str(text) })
+}
+
+/// What every layer of `Store` has to do.
+priv fn conforms() needs { store.Store } fails { store.Stale, store.Unavailable } {
+    assert store.Store.load(1)? is .None
+    store.Store.save([row(1, 1, "sword"), row(2, 1, "gold")])?
+    assert holds(1, 1, "sword")? && holds(2, 1, "gold")?
+
+    // A trade: both or neither.
+    store.Store.save([row(2, 2, "sword"), row(1, 2, "gold")])?
+    assert holds(1, 2, "gold")? && holds(2, 2, "sword")?
+    let half = try { store.Store.save([row(1, 3, "gold, sword"), row(2, 2, "")])?; false } catch {
+        store.Stale { character } => character == 2
+        _ => ?
+    }
+    assert half
+    assert holds(1, 2, "gold")? && holds(2, 2, "sword")?
+
+    // Too old, already written, too far ahead, and 0, for a known and for a new character.
+    for version in [0u64, 1, 2, 4, std.u64.MAX] { assert refused(row(1, version, "x"))? }
+    for version in [0u64, 2, std.u64.MAX] { assert refused(row(9, version, "x"))? }
+    assert holds(1, 2, "gold")? && store.Store.load(9)? is .None
+
+    // One character twice in a batch, no bytes at all, every byte value, and the largest id.
+    let bytes: Vec<u8> = []
+    for b in 0u64..256 { bytes.push(b.to_u8()) }
+    store.Store.save([row(1, 3, "a"), row(1, 4, "")])?
+    assert holds(1, 4, "")?
+    store.Store.save([store.Save { character: std.u64.MAX, version: 1, data: bytes.clone() }])?
+    assert store.Store.load(std.u64.MAX)? == .Some(store.Saved { version: 1, data: move bytes })
+    store.Store.save([])?
+}
+
+priv fn refused(s: store.Save) -> bool needs { store.Store } fails { store.Unavailable } {
+    try { store.Store.save([s.clone()])?; false } catch {
+        store.Stale { character } => character == s.character
+        _ => ?
+    }
+}
+
+test "memory keeps records and refuses what is out of date" {
+    provide { store.Memory } { conforms()? }
+}
