@@ -1,0 +1,52 @@
+/// How often one key, such as an address or an account name, may do something.
+namespace accounts
+
+/// `burst` tries at once, then one more every `every_s` seconds.
+@derive(Copy, Eq, Show)
+pub struct Rate { burst: u64, every_s: u64 }
+
+priv const SECOND: u64 = 1_000_000_000
+priv const SWEEP_NS: u64 = 10_000_000_000
+
+/// Remembers one number per key: when it will have all its tries back. Keys that already do are
+/// forgotten, and at most `capacity` are kept, so strangers can't fill the memory.
+pub struct Limit {
+    priv rate: Rate,
+    priv capacity: u64,
+    /// Keyed, so nobody can pick names that collide.
+    priv key: std.crypto.SipKey,
+    priv full_at: Map<u64, u64>,
+    priv next_sweep: u64,
+}
+
+pub fn Limit.new(rate: Rate, capacity: u64, key: std.crypto.SipKey) -> Limit {
+    Limit { rate, capacity, key, full_at: Map.new<u64, u64>(), next_sweep: 0 }
+}
+
+/// Uses up one try of `who`. Answers how many seconds to wait first: 0 means go ahead, and anything
+/// else that nothing was used up. `now` is in nanoseconds.
+pub fn Limit.take(mut l: Limit, who: str, now: u64) -> u64 {
+    let id = l.key.hash24(who)
+    let step = l.rate.every_s * SECOND
+    let known = l.full_at.lookup(id)
+    let from = std.num.max(known ?? now, now)
+    let allowed = now + (l.rate.burst - 1) * step
+    if from > allowed { return (from - allowed + SECOND - 1) / SECOND }
+    if known.is_none() && l.full_at.len() >= l.capacity {
+        if now >= l.next_sweep {
+            l.full_at.retain({ (_id: u64, full_at: u64) -> bool => full_at > now })
+            l.next_sweep = now + SWEEP_NS
+        }
+        if l.full_at.len() >= l.capacity { return SWEEP_NS / SECOND }
+    }
+    l.full_at.insert(id, from + step)
+    0
+}
+
+/// Returns a try that turned out not to count.
+pub fn Limit.give_back(mut l: Limit, who: str) {
+    let id = l.key.hash24(who)
+    if l.full_at.lookup(id) is .Some(t) {
+        l.full_at.insert(id, t - std.num.min(t, l.rate.every_s * SECOND))
+    }
+}

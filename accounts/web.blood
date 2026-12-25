@@ -1,0 +1,83 @@
+/// The login service over HTTP. Both requests take `{"name": "..", "password": ".."}` as JSON:
+///
+/// - `POST /signup` answers 201 with `{}`.
+/// - `POST /login` answers 200 with `{"grant": "<hex>", "server": 1, "expires": 1800000000}`.
+///   `rampage.Grant.decode` reads the grant's bytes.
+///
+/// Refusals are 4xx or 5xx with `{"code": "..", "message": ".."}`.
+namespace accounts
+
+@derive(std.Json)
+priv struct Credentials { name: str, password: str }
+
+@derive(std.Json)
+priv struct PassJson { grant: str, server: u32, expires: u64 }
+
+priv const SIGN_UP: u32 = 1
+priv const LOG_IN: u32 = 2
+
+/// No honest request is bigger.
+pub const MAX_BODY: u64 = 2048
+
+/// It believes the last address in `X-Forwarded-For`, so it must only be reachable through a proxy
+/// that adds one. `accounts.main` listens on this machine alone for that reason.
+pub layer Web(desk: view Desk): http.App needs { Directory, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/signup", SIGN_UP)?
+        b.add(.Post, "/login", LOG_IN)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        answer(desk, req).with_header("Cache-Control", "no-store")
+    }
+}
+
+priv fn answer(desk: Desk, req: http.Request) -> http.Response
+    needs { Directory, std.sys.Clock, std.sys.Random } {
+    let body = req.body_bytes()
+    let c = try { std.json.decode<Credentials>(std.text.from_utf8_slice(body)?)? } catch {
+        std.Malformed { .. } | std.json.Bad { .. } => return http.Response.error_json(400, "bad_request", "send JSON with a name and a password")
+    }
+    let from = caller(req)
+    try {
+        if req.route_id == SIGN_UP {
+            desk.sign_up(c.name, c.password, from)?
+            http.Response.json(201, Empty {})
+        } else {
+            let pass = desk.log_in(c.name, c.password, from)?
+            let grant = std.bytes.Bytes.with_capacity(rampage.GRANT_BYTES)
+            pass.grant.encode(mut grant)
+            http.Response.json(200, PassJson {
+                grant: std.enc.hex_str(grant), server: pass.server, expires: pass.expires,
+            })
+        }
+    } catch { e => refusal(e) }
+}
+
+@derive(Copy, std.Json)
+priv struct Empty {}
+
+priv fn refusal(e: Refused) -> http.Response {
+    match e {
+        .BadName => http.Response.error_json(400, "bad_name", "a name has 3 to 20 letters, digits, _ or -")
+        .BadPassword => http.Response.error_json(400, "bad_password", "a password has $PASSWORD_MIN to $PASSWORD_MAX bytes")
+        .Taken => http.Response.error_json(409, "taken", "that name is taken")
+        .Wrong => http.Response.error_json(401, "wrong", "wrong name or password")
+        .TooMany { wait_s } => http.Response.error_json(429, "too_many", "try again in $wait_s seconds")
+            .with_header("Retry-After", "$wait_s")
+        // The reason is ours to know, not the caller's.
+        .Unavailable { .. } => http.Response.error_json(503, "unavailable", "try again later")
+    }
+}
+
+/// What to rate limit a request by. One IPv6 customer owns at least a /64, so that counts as one.
+priv fn caller(req: http.Request) -> str {
+    let list = req.header("X-Forwarded-For") ?? return "direct"
+    let hops = list.split(",")
+    match http.parse_ip(hops[hops.len() - 1].trim()) {
+        .Some(.V4 { addr }) => "4:$addr"
+        .Some(.V6 { hi, .. }) => "6:$hi"
+        .None => "unknown"
+    }
+}

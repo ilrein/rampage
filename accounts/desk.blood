@@ -1,0 +1,133 @@
+/// Signing up and logging in.
+namespace accounts
+
+pub struct Config {
+    /// Shared with the game servers and nobody else. See `rampage.Grant`.
+    service_key: [u8; 32],
+    /// The game server that tickets are for.
+    server: u32 = 1,
+    ticket_seconds: u64 = 60,
+    cost: Cost = Cost {},
+    /// Per address. Every try costs us a password hash, so right ones count too; a shared address,
+    /// such as a school's, needs some room.
+    logins: Rate = Rate { burst: 30, every_s: 6 },
+    sign_ups: Rate = Rate { burst: 5, every_s: 300 },
+    /// Wrong passwords per name, from anywhere. The price of stopping a guesser who has many addresses
+    /// is that they can also keep a player out while they try.
+    wrong_passwords: Rate = Rate { burst: 20, every_s: 30 },
+}
+
+@derive(Eq, Show)
+pub enum Refused {
+    /// See `name_ok`.
+    BadName,
+    /// See `password_ok`.
+    BadPassword,
+    Taken,
+    /// No such name or not its password. Which one is not said, and takes as long either way.
+    Wrong,
+    TooMany { wait_s: u64 },
+    Unavailable { why: str },
+}
+
+/// What a player needs to enter the game. Send it only over HTTPS.
+pub struct Pass {
+    grant: rampage.Grant,
+    server: u32,
+    /// Unix seconds.
+    expires: u64,
+}
+
+priv struct Limits { logins: Limit, sign_ups: Limit, wrong_passwords: Limit }
+
+priv const LIMIT_KEYS: u64 = 100_000
+
+/// Close it when done.
+pub linear struct Desk {
+    priv config: Config,
+    priv limits: std.sync.Shared<std.sync.Mutex<Limits>>,
+    /// Checked when a name doesn't exist, so that the answer takes as long as for one that does.
+    priv decoy: str,
+}
+
+pub fn Desk.open(move config: Config) -> Desk needs { std.sys.Random } fails { Refused } {
+    let limits = Limits {
+        logins: Limit.new(config.logins, LIMIT_KEYS, sip_key()?),
+        sign_ups: Limit.new(config.sign_ups, LIMIT_KEYS, sip_key()?),
+        wrong_passwords: Limit.new(config.wrong_passwords, LIMIT_KEYS, sip_key()?),
+    }
+    let .Some(decoy) = hash_password("no password", random(16)?, config.cost) else {
+        fail .Unavailable { why: "the password cost is out of range" }
+    }
+    Desk { config, limits: std.sync.Shared.new_mutex(limits), decoy }
+}
+
+pub fn Desk.close(move d: Desk) {
+    let Desk { limits, .. } = move d
+    std.sync.Shared.release_mutex(move limits)
+}
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Refused } {
+    try { std.sys.Random.bytes(n)? } catch { e => fail Refused.Unavailable { why: "no randomness: $e" } }
+}
+
+priv fn sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { Refused } {
+    try { std.crypto.SipKey.random()? } catch { e => fail Refused.Unavailable { why: "no randomness: $e" } }
+}
+
+/// Makes an account and its character id. `from` is the player's address.
+pub fn Desk.sign_up(d: Desk, name: str, password: str, from: str)
+    needs { Directory, std.sys.Clock, std.sys.Random } fails { Refused } {
+    if !name_ok(name) { fail .BadName }
+    if !password_ok(password) { fail .BadPassword }
+    let now = std.sys.Clock.now()
+    let wait_s = std.sync.Shared.with_mutex(d.limits, { mut l => l.sign_ups.take(from, now) })
+    if wait_s > 0 { fail .TooMany { wait_s } }
+
+    let .Some(hash) = hash_password(password, random(16)?, d.config.cost) else {
+        fail .Unavailable { why: "the password cost is out of range" }
+    }
+    // 63 random bits, so ids need no counter shared between servers and fit SQL's signed numbers.
+    // Never 0, which reads as "no character".
+    let character = std.num.max(std.bytes.load_u64_le(random(8)?, 0) >> 1, 1)
+    try { Directory.add(Account { name: name.clone(), password: hash, character })? } catch {
+        Taken { .. } => fail Refused.Taken
+        Unavailable { why } => fail Refused.Unavailable { why }
+    }
+}
+
+/// Checks a password and hands out a ticket for the game server. `from` is the player's address.
+pub fn Desk.log_in(d: Desk, name: str, password: str, from: str) -> Pass
+    needs { Directory, std.sys.Clock, std.sys.Random } fails { Refused } {
+    // Nobody can have signed up with these, so don't spend a hash on them.
+    if !name_ok(name) || !password_ok(password) { fail .Wrong }
+    let now = std.sys.Clock.now()
+    let who = folded(name)
+    // Both are charged before the slow part, so many tries at once can't slip through together.
+    let wait_s = std.sync.Shared.with_mutex(d.limits, { mut l =>
+        let wait_s = l.logins.take(from, now)
+        if wait_s > 0 { wait_s } else { l.wrong_passwords.take(who, now) }
+    })
+    if wait_s > 0 { fail .TooMany { wait_s } }
+
+    let found = try { Directory.find(name)? } catch {
+        Unavailable { why } => {
+            std.sync.Shared.with_mutex(d.limits, { mut l => l.wrong_passwords.give_back(who) })
+            fail Refused.Unavailable { why }
+        }
+    }
+    let .Some(account) = found else {
+        let _ = password_matches(password, d.decoy)
+        fail .Wrong
+    }
+    if !password_matches(password, account.password) { fail .Wrong }
+    std.sync.Shared.with_mutex(d.limits, { mut l => l.wrong_passwords.give_back(who) })
+
+    let bytes = random(rampage.GRANT_RANDOM)?
+    let seed: [u8; 64] = [0; 64]
+    for i in 0..rampage.GRANT_RANDOM { seed[i] = bytes[i] }
+    let unix = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000
+    let expires = unix + d.config.ticket_seconds
+    let grant = rampage.Grant.issue(d.config.service_key, seed, account.character, d.config.server, expires)
+    Pass { grant, server: d.config.server, expires }
+}
