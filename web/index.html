@@ -17,11 +17,16 @@
 </section>
 
 <p id="line" hidden></p>
+<section id="chat" hidden>
+  <ol id="log" aria-live="polite" aria-label="Chat"></ol>
+  <form id="say"><input id="words" maxlength="200" autocomplete="off" enterkeyhint="send" placeholder="Press Enter to talk" aria-label="Say something"></form>
+</section>
 <p id="toast" role="status"></p>
 
 <section id="cover">
   <h1>Rampage</h1>
   <p id="status">Connecting…</p>
+  <button id="again" hidden>Play here instead</button>
 </section>
 
 <p id="keys" hidden><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move <kbd class="wide">Space</kbd> attack</p>
