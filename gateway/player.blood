@@ -4,7 +4,6 @@
 namespace gateway
 
 pub struct Player {
-    character: u64,
     link: rampage.Link,
     mail: rampage.Reliable,
     /// Whether the server has let them in.
@@ -39,10 +38,14 @@ pub fn Player.new(config: Config, server: std.sys.SocketAddr, character: u64, no
     let random: [u8; 64] = [0; 64]
     for i in 0..64u64 { random[i] = fresh[i] }
     let grant = rampage.Grant.issue(config.key, random, character, config.number, rampage.unix_now() + 60)
+    Player.carrying(move grant, server, std.bytes.load_u64_le(fresh, 64), now_ns)
+}
+
+/// A player who already has a ticket for the server at `server`. `salt` is fresh and random.
+pub fn Player.carrying(move grant: rampage.Grant, server: std.sys.SocketAddr, salt: u64, now_ns: u64) -> Player {
     Player {
-        character,
         mail: rampage.Reliable.new(grant.session.to_u32()),
-        link: rampage.Link.new(server, move grant, std.bytes.load_u64_le(fresh, 64)),
+        link: rampage.Link.new(server, move grant, salt),
         joined: false, heard_ns: now_ns,
     }
 }
@@ -103,8 +106,8 @@ pub fn Player.hear(
             return .Goodbye
         }
         .Some(.Moved { to }) => {
-            // The browser only has to know that everything starts afresh.
-            push_frame(mut out.kept, BINARY, msg)
+            // The browser only has to know that everything starts afresh. The ticket after it stays here.
+            push_frame(mut out.kept, BINARY, msg.view_of()[..rampage.MOVED_HEAD])
             return .Moved { to }
         }
         .None => {}

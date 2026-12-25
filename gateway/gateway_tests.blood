@@ -116,7 +116,7 @@ priv fn shelve(mut server: rampage.Server<Meadow>, fd: std.os.Fd) needs { std.sy
     for w in std.mem.take(mut server.books.work) {
         match w {
             .Load { character } => server.loaded(fd, character, 0, .None)
-            .Save { character, .. } => server.books.saved(character)
+            .Save { ticket, .. } => server.saved(fd, ticket)
         }
     }
 }

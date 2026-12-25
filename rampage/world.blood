@@ -94,7 +94,7 @@ pub fn World.despawn(mut w: World, id: u32) {
     }
     w.entities.truncate(last)
     // The last one takes the empty place, as in `entities`.
-    let _ = try { .Some(w.trails.swap_remove(at)?) } catch { NotFound => Option<Trail>.None }
+    let _: Option<Trail> = try { .Some(w.trails.swap_remove(at)?) } catch { NotFound => .None }
 }
 
 /// Sends `bytes` to the player who controls entity `to`. Nobody hears it if that isn't a player.

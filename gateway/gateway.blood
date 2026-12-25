@@ -368,11 +368,13 @@ priv fn Gateway.read_server(mut g: Gateway, i: u64, now: u64) needs { std.sys.Ne
     }
 }
 
-/// Logs the same character in at another server.
-priv fn Gateway.follow(mut g: Gateway, i: u64, to: std.sys.SocketAddr, now: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
+/// Logs the same character in at another server, with the ticket that `g.msg` ends with.
+priv fn Gateway.follow(mut g: Gateway, i: u64, to: std.sys.SocketAddr, now: u64) -> bool needs { std.sys.Random } {
     if g.conns[i].player.len() == 0 { return false }
+    let .Some(grant) = rampage.Grant.decode(g.msg.view_of()[rampage.MOVED_HEAD..]) else { return false }
     try {
-        g.conns[i].player[0] = Player.new(g.config, to, g.conns[i].player[0].character, now)?
+        let salt = std.sys.Random.bytes(8)?
+        g.conns[i].player[0] = Player.carrying(move grant, to, std.bytes.load_u64_le(salt, 0), now)
         true
     } catch { std.os.Errno { .. } => false }
 }
