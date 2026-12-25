@@ -138,8 +138,8 @@ and chat on. 100% means one full core.
 | 3,000 | 100 m × 100 m | 293% | 175 kbit/s | 20 |
 | 4,000 | 60 m × 60 m | 303% | 120 kbit/s | 10, in slow motion |
 
-These are single 8-second runs over loopback, not the internet. In the last two rows the bots compete with the
-server for the same cores, and 1% to 4% of them weren't in the game at the end.
+These are single 8-second runs over loopback, not the internet. The bots compete with the
+server for the same cores. In two runs of the last row, 1% and 6% of them weren't in the game at the end.
 
 ## What's next
 
