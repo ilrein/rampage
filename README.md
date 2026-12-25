@@ -3,6 +3,8 @@
 An experimental server framework for massively multiplayer online role-playing games, written in
 [Blood](https://github.com/anomalyco/blood).
 
+![Two players talk to each other among wolves, each in their own browser](docs/arena.png)
+
 You write the rules of the game. Rampage runs the world at a fixed tick, logs players in, encrypts
 their traffic, sends each of them only what is near them, delivers chat, and saves their characters.
 
@@ -20,9 +22,20 @@ blood run --release arena.server.main                  # the example game, on UD
 blood run --release arena.bots.main -- 1000 10         # in another terminal: 1,000 bots for 10 s
 ```
 
+To play it yourself, leave the server running, and in another terminal:
+
+```sh
+blood run --release gateway.main                       # then open http://localhost:8080
+```
+
+Open it in two windows with `?guest=ada` and `?guest=bob` to meet yourself.
+
 Set `RAMPAGE_DB=world.db` to keep characters in a SQLite file, and stop the server with Ctrl-C to save
-everyone first. Set `RAMPAGE_KEY` to 64 hex digits (`openssl rand -hex 32`) in both terminals to lock out
+everyone first. Set `RAMPAGE_KEY` to 64 hex digits (`openssl rand -hex 32`) in every terminal to lock out
 anyone without the key.
+
+For names and passwords, run `accounts.main` with the same key; [accounts/web.blood](accounts/web.blood) describes
+its two requests. The accounts service and the gateway don't speak HTTPS. Put a web server that does in front of them.
 
 ## Write a game
 
@@ -89,6 +102,14 @@ server and load-test bots.
   ticket, the server remembers nothing about them, so forged addresses can't fill it up.
 - **Saves never block.** Characters are saved every 30 seconds and on leaving, by a task of its own. Each save
   carries a version number, so a server that froze and came back can't undo what happened since.
+- **Trades are all or nothing.** When something passes between two players, both are saved in one database
+  transaction, or neither is. Pulling the plug at the worst moment can't copy a sword.
+- **Fair hits.** The world remembers the last half second, so a game can judge a blow by what the attacker saw on
+  their screen, whatever their delay.
+- **More than one server.** A world can be split into zones, each run by its own process. A player's last save is
+  stored before the next server lets them in, so a character is never in two places.
+- **Limits on everyone.** What one player can send in a tick is capped, so a modified client can't slow the
+  others down.
 - **Whole-number positions**, in millimetres, so movement is the same on every machine.
 
 The tests run the real server and real clients on Blood's simulated network and clock, dropping one
@@ -99,6 +120,7 @@ packet in three and delaying the rest by up to 120 ms.
 | [`rampage`](rampage) | The server, the client, the protocol and the world |
 | [`store`](store) | Saved characters, in SQLite, PostgreSQL or memory |
 | [`cluster`](cluster) | Splitting the world over several servers |
+| [`accounts`](accounts) | Names, passwords and login tickets |
 | [`gateway`](gateway), [`web`](web) | Playing in a browser |
 | [`examples/arena`](examples/arena) | A small game, and bots to load it |
 
@@ -109,11 +131,11 @@ and chat on. 100% means one full core.
 
 | Players | Field | Server CPU | Sent per player | Ticks a second |
 |---|---|---|---|---|
-| 1,000 | 1 km × 1 km | 17% | 10 kbit/s | 20 |
-| 3,000 | 1 km × 1 km | 50% | 15 kbit/s | 20 |
-| 1,000 | 100 m × 100 m | 75% | 160 kbit/s | 20 |
-| 2,000 | 100 m × 100 m | 203% | 180 kbit/s | 20 |
-| 3,000 | 100 m × 100 m | 298% | 175 kbit/s | 19 |
+| 1,000 | 1 km × 1 km | 14% | 10 kbit/s | 20 |
+| 3,000 | 1 km × 1 km | 41% | 15 kbit/s | 20 |
+| 1,000 | 100 m × 100 m | 72% | 160 kbit/s | 20 |
+| 2,000 | 100 m × 100 m | 188% | 180 kbit/s | 20 |
+| 3,000 | 100 m × 100 m | 293% | 175 kbit/s | 20 |
 | 4,000 | 60 m × 60 m | 303% | 120 kbit/s | 10, in slow motion |
 
 These are single 8-second runs over loopback, not the internet. In the last two rows the bots compete with the
@@ -121,9 +143,9 @@ server for the same cores, and 1% to 4% of them weren't in the game at the end.
 
 ## What's next
 
-- **Lag compensation:** judge a hit by what the attacker saw.
 - **Things that span servers:** guilds, private messages, auctions.
 - **Interest by importance:** update a party member or a target more often than a passer-by.
+- **Bigger tests**, over the real internet and with bots on other machines.
 - **An audit** of everything about tickets and encryption.
 
 ## Standing on shoulders
