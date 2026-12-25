@@ -73,6 +73,12 @@ pub fn Trades.find(t: Trades, character: u64) -> Option<view Trade> {
     t.open.get_view(i)
 }
 
+/// Who `character` is trading with.
+pub fn Trades.partner(t: Trades, character: u64) -> Option<u64> {
+    let .Some(i) = t.index(character) else { return .None }
+    .Some(if t.open[i].a.character == character { t.open[i].b.character } else { t.open[i].a.character })
+}
+
 /// `from` asks `to` for a trade, instead of anyone asked before. `false` if `from` is already in one
 /// or asks themselves. The game decides who may ask whom, such as only players close by.
 pub fn Trades.ask(mut t: Trades, from: u64, to: u64) -> bool {
