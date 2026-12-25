@@ -64,7 +64,7 @@ priv fn serve()
                 let ms = std.num.max((now - began) / 1_000_000, 1)
                 let kbit = (server.stats.bytes_sent - before.bytes_sent) * 8 / ms
                 std.sys.Stdio.eprintln(
-                    "tick ${server.world.tick}: ${server.players()} players, ${server.stats.snapshots - before.snapshots} snapshots in $ms ms, $kbit kbit/s out, ${server.stats.skipped - before.skipped} ticks skipped",
+                    "tick ${server.world.tick}: ${server.players()} players, ${server.stats.snapshots - before.snapshots} snapshots in $ms ms, $kbit kbit/s out, ${server.stats.skipped - before.skipped} ticks skipped, ${server.pace()} ticks a second",
                 )
                 before = server.stats
                 began = now

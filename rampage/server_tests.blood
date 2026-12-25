@@ -22,7 +22,7 @@ priv fn Shelf.serve(mut db: Shelf, mut server: rampage.Server<Meadow>, fd: std.o
             }
             .Save { character, version, data } => {
                 db.rows.insert(character, (version, data.clone()))
-                server.books.saved(character)
+                server.saved(fd, character)
             }
         }
     }
@@ -189,5 +189,46 @@ test "a second login takes over, a used or expired ticket does nothing" {
         let thief: Vec<rampage.Client> = [rampage.Client.new(addr, move copy, 3)]
         play(mut server, mut db, fd, mut thief, socks, rampage.Input {}, 10)
         assert thief[0].phase == .Joining && server.players() == 0
+    }
+}
+
+test "the door decides who enters, and leavers are told where to go, through packet loss" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic,
+        std.sys.Random.Live,
+    } {
+        std.sim.TapeCtrl.seed(seed)
+        let fd = open_socket()?
+        defer std.sys.Net.close_quiet(move fd)
+        let socks = Vec.new_linear<std.os.Fd>()
+        defer socks.drain_with { move s => std.sys.Net.close_quiet(move s) }
+        for _ in 0..4 { socks.push_linear(open_socket()?) }
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let clients: Vec<rampage.Client> = [client(addr, 100)?, client(addr, 200)?, client(addr, 300)?, client(addr, 400)?]
+        let server = rampage.Server.new(Meadow {}, SERVICE_KEY, 1, rampage.Config { world_size: 100_000 })?
+        let db = Shelf.new()
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 4, max_jitter_ns: 60_000_000 })
+        play(mut server, mut db, fd, mut clients, socks, rampage.Input {}, 100)
+
+        assert clients[0].phase == .Playing && clients[1].phase == .Playing
+        assert server.players() == 2
+        // The claim was stored first, and is what they came in with.
+        let .Some((_, claimed)) = db.rows.lookup(200) else { return assert false }
+        let .Some(second) = clients[1].me() else { return assert false }
+        assert claimed == [7u8, 0, 0, 0] && second.x == 7
+        assert clients[2].phase == .Over && clients[2].why == .Moved && clients[2].moved_to == .Some(FAR_AWAY)
+        assert db.rows.lookup(300) is .None && db.rows.lookup(400) is .None
+
+        let there = std.sys.SocketAddr.localhost(9)
+        assert server.redirect(clients[0].entity, there, [1, 2, 3, 4])
+        assert !server.redirect(clients[0].entity, there, [5])
+        // Nothing is said while the character isn't stored yet.
+        for _ in 0..5 { server.tick(fd, 0) }
+        clients[0].update(socks[0], std.sim.ClockCtrl.peek_ns(), rampage.Input {})
+        assert clients[0].phase == .Playing && server.players() == 1
+        play(mut server, mut db, fd, mut clients, socks, rampage.Input {}, 20)
+        assert clients[0].phase == .Over && clients[0].moved_to == .Some(there)
+        let .Some((_, last)) = db.rows.lookup(100) else { return assert false }
+        assert last == [1u8, 2, 3, 4]
     }
 }
