@@ -42,7 +42,17 @@ canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
 #cover h1 { font-size: clamp(48px, 12vw, 112px); line-height: 1; letter-spacing: -.04em; font-weight: 800; }
 #cover p { color: var(--quiet); font-size: 17px; }
 
-#again { justify-self: center; margin-top: 12px; padding: 12px 20px; border: 0; border-radius: 10px; background: var(--you); color: #14211c; font: inherit; font-weight: 700; cursor: pointer; }
+#again, #door button { justify-self: center; margin-top: 12px; padding: 12px 20px; border: 0; border-radius: 10px; background: var(--you); color: #14211c; font: inherit; font-weight: 700; cursor: pointer; }
+
+#door { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: min(320px, 100%); margin: 20px auto 0; text-align: left; }
+#door label { grid-column: 1 / -1; color: var(--quiet); font-size: 14px; }
+#door input { display: block; width: 100%; margin-top: 4px; padding: 11px 12px; border: 1px solid #ffffff2e; border-radius: 8px; background: #0005; color: var(--ink); font: inherit; font-size: 16px; user-select: text; -webkit-user-select: text; }
+#door button { justify-self: stretch; margin: 0; }
+#door #login { grid-column: 1 / -1; }
+#door button.plain { padding-inline: 8px; background: #ffffff1f; color: var(--ink); }
+#door button:disabled { opacity: .5; cursor: default; }
+#door #trouble { grid-column: 1 / -1; font-size: 14px; color: #ff9d8a; }
+#trouble:empty { display: none; }
 
 #chat { position: fixed; left: max(20px, env(safe-area-inset-left)); bottom: max(20px, env(safe-area-inset-bottom)); width: 300px; }
 #log { max-height: 168px; margin: 0 0 8px; padding: 0 4px; overflow: hidden; list-style: none; text-shadow: 0 1px 3px #000c; }

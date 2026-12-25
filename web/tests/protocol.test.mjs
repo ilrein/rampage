@@ -1,7 +1,7 @@
 // Run with `node --test web/tests/`.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { BYE, Session, applySnapshot, encodeMail, encodeMove, newer } from "../protocol.js";
+import { BYE, Session, applySnapshot, encodeHello, encodeMail, encodeMove, newer } from "../protocol.js";
 
 const bytes = (...parts) => new DataView(Uint8Array.from(parts.flat()).buffer);
 const u16 = (n) => [n & 255, (n >> 8) & 255];
@@ -13,6 +13,8 @@ test("messages have the layout wire.blood reads", () => {
   const move = encodeMove(258, { seq: 3, dx: -127, dy: 127, buttons: 1 });
   assert.deepEqual([...new Uint8Array(move)], [3, 2, 1, 0, 0, 3, 0, 0, 0, 129, 127, 1]);
   assert.deepEqual([...new Uint8Array(encodeMail(1, Uint8Array.of(104, 105)))], [5, 1, 104, 105]);
+  assert.deepEqual([...new Uint8Array(encodeHello({ guest: "00ff10" }))], [2, 0, 255, 16]);
+  assert.deepEqual([...new Uint8Array(encodeHello({ grant: "0a" }))], [1, 10]);
 });
 
 test("a snapshot adds, changes and removes without touching its base", () => {
