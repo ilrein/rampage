@@ -20,8 +20,12 @@ pub struct Client {
     acked: u32,
     seen: Vec<Seen>,
     snapshots: u64,
+    /// The names this client has asked for with `who`.
+    names: Map<u32, Name>,
     /// Guaranteed messages, to and from the game.
     mail: Reliable,
+    /// How many packets of guaranteed messages one `update` may send.
+    mail_packets: u32,
     priv link: Link,
     priv history: Vec<View>,
     priv seq: u32,
@@ -42,7 +46,7 @@ pub fn Client.new(server: std.sys.SocketAddr, move grant: Grant, salt: u64) -> C
     for _ in 0..CLIENT_HISTORY { history.push(View {}) }
     Client {
         mail: Reliable.new(grant.session.to_u32()),
-        phase: .Joining, why: .Left, moved_to: .None, pass: .None, entity: 0, tick_hz: 0, tick: 0, acked: 0, seen: [], snapshots: 0,
+        phase: .Joining, why: .Left, moved_to: .None, pass: .None, entity: 0, tick_hz: 0, tick: 0, acked: 0, seen: [], snapshots: 0, names: Map.new(), mail_packets: 1,
         link: Link.new(server, move grant, salt), history: move history, seq: 0, heard_ns: 0,
         plain: std.bytes.Bytes.new(), msg: std.bytes.Bytes.new(),
     }
@@ -69,12 +73,21 @@ pub fn Client.update(mut c: Client, fd: std.os.Fd, now_ns: u64, input: Input) ne
             c.seq = c.seq.wrapping_add(1)
             encode_move(c.tick, Input { seq: c.seq, ..input }, mut c.msg)
             c.link.send(fd, c.msg)
-            c.msg.clear()
-            c.msg.push_byte(MSG_MAIL)
-            if c.mail.write(now_ns, 1100, mut c.msg) != 0 { c.link.send(fd, c.msg) }
+            for _ in 0..c.mail_packets {
+                c.msg.clear()
+                c.msg.push_byte(MSG_MAIL)
+                if c.mail.write(now_ns, 1100, mut c.msg) == 0 { break }
+                c.link.send(fd, c.msg)
+            }
         }
         .Over => {}
     }
+}
+
+/// Asks what entities are called; the answers end up in `names`. Either may get lost, so ask again.
+pub fn Client.who(mut c: Client, fd: std.os.Fd, ids: [u32]) needs { std.sys.Net } requires ids.len() <= MAX_WHO {
+    encode_who(ids, mut c.msg)
+    c.link.send(fd, c.msg)
 }
 
 /// The client for the server this player was sent to, when `why` is `Moved`. `salt` is new again.
@@ -119,6 +132,7 @@ priv fn Client.handle(mut c: Client, now_ns: u64) {
             c.snapshots += 1
         }
         .Some(.Mail) if c.phase == .Playing => { let _ = c.mail.read(now_ns, c.plain, 1) }
+        .Some(.Names) => { for (id, name) in read_names(c.plain) { c.names.insert(id, name) } }
         .Some(.Bye { why }) => {
             c.phase = .Over
             c.why = why

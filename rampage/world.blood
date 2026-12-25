@@ -53,6 +53,8 @@ pub struct World {
     trades: Vec<(u32, u32)>,
     /// One for each of `entities`, in the same order.
     priv trails: Vec<Trail>,
+    /// Entities that have a name: all players, and whatever else the game names with `World.name`.
+    priv names: Map<u32, Name>,
     priv slots: Map<u32, u64>,
     priv next_id: u32,
     priv cell: i32,
@@ -69,7 +71,7 @@ pub fn World.new(size: i32, want_cell: i32) -> World requires size > 0 && want_c
     let cell = std.num.max(want_cell, size / 256 + 1)
     let side = (size / cell).to_u64() + 1
     World {
-        entities: [], size, tick: 0, mail: [], trails: [], trades: [], slots: Map.new(), next_id: 1, cell, side,
+        entities: [], size, tick: 0, mail: [], trails: [], names: Map.new(), trades: [], slots: Map.new(), next_id: 1, cell, side,
         starts: Vec.filled<u64>(side * side + 1, 0), items: [], homes: [],
     }
 }
@@ -84,7 +86,14 @@ pub fn World.spawn(mut w: World, e: Entity) -> u32 {
     id
 }
 
+/// Gives entity `id` a name, which clients can ask for. Players already have theirs.
+pub fn World.name(mut w: World, id: u32, name: Name) { w.names.insert(id, name) }
+
+/// What `id` is called; empty if it has no name.
+pub fn World.name_of(w: World, id: u32) -> Name { w.names.lookup(id) ?? Name {} }
+
 pub fn World.despawn(mut w: World, id: u32) {
+    let _ = w.names.remove(id)
     let .Some(at) = w.slots.remove(id) else { return }
     let last = w.entities.len() - 1
     if at != last {

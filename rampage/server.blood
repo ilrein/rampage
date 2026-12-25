@@ -11,10 +11,6 @@ priv const WELCOME_EVERY_S: u32 = 2
 /// How many packets tell a departing player where to go.
 priv const TIMES_TOLD: u32 = 10
 priv const PASS_LASTS_S: u64 = 30
-/// What one player may send in one tick: packets, and messages to the game. More packets are dropped, and
-/// more messages wait for the next tick.
-priv const MAX_PACKETS: u32 = 40
-priv const MAX_ORDERS: u32 = 16
 
 /// The rules of one game. Rampage calls these on one thread, in a fixed order. They can't reach the
 /// network or a database, so they can never make the world wait.
@@ -60,6 +56,12 @@ pub struct Config {
     max_players: u64 = 5000,
     /// Seconds of silence after which a player is dropped.
     timeout_s: u32 = 5,
+    /// What one player may send in one tick: packets, and messages to the game. More packets are dropped,
+    /// and more messages wait for the next tick.
+    max_packets: u32 = 40,
+    max_orders: u32 = 16,
+    /// How many packets of guaranteed messages one player may get in one tick.
+    mail_packets: u32 = 1,
 }
 
 /// A player whose character is still being fetched. Everything is ready except who they are.
@@ -78,6 +80,7 @@ priv struct Session {
     opener: Opener,
     addr: std.sys.SocketAddr,
     character: u64,
+    name: Name,
     entity: u32,
     heard: u32,
     /// Packets since the last tick.
@@ -163,6 +166,10 @@ pub fn Server.new<G>(move game: G, key: [u8; 32], number: u32, config: Config) -
 
 /// How many times a second the world moves when the server keeps up.
 pub fn Server.tick_hz<G: Game>(s: Server<G>) -> u16 { s.config.tick_hz }
+
+/// Which of a player's saves is the newest here. It only ever goes up, on whichever server they are, so
+/// it tells two stays of the same character apart.
+pub fn Server.version_of<G>(s: Server<G>, character: u64) -> u64 { s.books.version_of(character) }
 
 pub fn Server.players<G>(s: Server<G>) -> u64 { s.sessions.len() }
 
@@ -250,7 +257,7 @@ priv fn Server.log_in<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.So
     }
     if (s.waiting.any { w => w.session.id == t.session }) { return true }
     if !s.spent.spend(t, unix_s) { return false }
-    let session = Session.new(keys, addr, t.character)
+    let session = Session.new(keys, addr, t.character, t.name)
     // The newest login wins: whoever had this character makes way, and is saved first.
     let claim: Option<Vec<u8>> = .None
     if s.waiting_for(t.character) is .Some(i) {
@@ -279,12 +286,12 @@ priv fn Server.refuse<G>(mut s: Server<G>, fd: std.os.Fd, move p: Session, why: 
     p.post(fd, s.msg, mut s.tx)
 }
 
-priv fn Session.new(keys: SessionKeys, addr: std.sys.SocketAddr, character: u64) -> Session {
+priv fn Session.new(keys: SessionKeys, addr: std.sys.SocketAddr, character: u64, name: Name) -> Session {
     let history: Vec<View> = []
     for _ in 0..SERVER_HISTORY { history.push(View {}) }
     Session {
         id: keys.id, sealer: Sealer.new(keys.to_client, keys.id), opener: Opener.new(keys.to_server, keys.id),
-        addr, character, entity: 0, heard: 0, history: move history, mail: Reliable.new(keys.id.to_u32()),
+        addr, character, name, entity: 0, heard: 0, history: move history, mail: Reliable.new(keys.id.to_u32()),
     }
 }
 
@@ -296,7 +303,7 @@ priv fn Server.welcome<G>(mut s: Server<G>, fd: std.os.Fd, i: u64) needs { std.s
 /// A packet that claims to belong to session `id`. Answers `false` if it doesn't.
 priv fn Server.sealed<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.SocketAddr, id: u64, now_ns: u64) -> bool needs { std.sys.Net } {
     let .Some(i) = s.by_id.lookup(id) else { return false }
-    if s.sessions[i].packets >= MAX_PACKETS { return false }
+    if s.sessions[i].packets >= s.config.max_packets { return false }
     let .Some(opened) = s.sessions[i].opener.open(s.rx, mut s.plain) else { return false }
     // The seal proves who sent it, so a phone that changed networks simply goes on from there.
     if opened.newest { s.sessions[i].addr = addr }
@@ -314,15 +321,30 @@ priv fn Server.sealed<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.So
             s.hear(i)
             return fine
         }
+        .Some(.Who) => s.introduce(fd, i)
         .Some(.Leave) => s.end(fd, i, .Left)
         .None => return false
     }
     true
 }
 
+/// Answers player `i`, who asked in `s.plain` what some entities are called.
+priv fn Server.introduce<G>(mut s: Server<G>, fd: std.os.Fd, i: u64) needs { std.sys.Net } {
+    s.msg.clear()
+    s.msg.push_byte(MSG_NAMES)
+    for k in 0..(s.plain.len() - 1) / 4 {
+        let id = std.bytes.load_u32_le(s.plain, 1 + k * 4)
+        let name = s.world.name_of(id)
+        if name.is_empty() { continue }
+        s.msg.push_u32_le(id)
+        name.push(mut s.msg)
+    }
+    if s.msg.len() > 1 { s.sessions[i].post(fd, s.msg, mut s.tx) }
+}
+
 /// Hands the game what player `i` said, as far as they may still say something in this tick.
 priv fn Server.hear<G: Game>(mut s: Server<G>, i: u64) {
-    while s.sessions[i].orders < MAX_ORDERS {
+    while s.sessions[i].orders < s.config.max_orders {
         let .Some(m) = s.sessions[i].mail.next() else { return }
         s.sessions[i].orders += 1
         s.game.message(mut s.world, s.sessions[i].entity, m.lane, m.body)
@@ -375,7 +397,7 @@ priv fn Server.see_off<G>(mut s: Server<G>, fd: std.os.Fd) needs { std.sys.Net, 
             let fresh = try { std.sys.Random.bytes(GRANT_RANDOM)? } catch { std.os.Errno { .. } => continue }
             let random: [u8; 64] = [0; 64]
             for i in 0..64u64 { random[i] = fresh[i] }
-            d.pass = .Some(Grant.issue(s.key, random, d.session.character, d.to.number, s.unix_s + PASS_LASTS_S))
+            d.pass = .Some(Grant.issue(s.key, random, d.session.character, d.session.name, d.to.number, s.unix_s + PASS_LASTS_S))
         }
         match d.pass {
             .Some(pass) => encode_moved(d.to.addr, pass, mut s.msg)
@@ -439,6 +461,7 @@ priv fn Server.enter<G: Game>(mut s: Server<G>, fd: std.os.Fd, w: u64, saved: Op
     let character = who.session.character
     let e = s.game.join(s.world, character, saved)
     let entity = s.world.spawn(Entity { character, input: Input {}, ..e })
+    s.world.name(entity, who.session.name)
     let i = s.sessions.len()
     s.by_id.insert(who.session.id, i)
     s.by_entity.insert(entity, i)
@@ -511,6 +534,7 @@ pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs 
     let world: view World = s.world
     let view_mm = s.config.view
     let pace = s.pace
+    let mail_packets = s.config.mail_packets
     let changed = s.pace != s.announced
     let welcome_every = WELCOME_EVERY_S * s.config.tick_hz.to_u32()
     s.announced = s.pace
@@ -523,9 +547,12 @@ pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs 
                 p.post(fd, msg, mut scratch.tx)
             }
             p.send_snapshot(world, view_mm, fd, mut scratch, mut msg)
-            msg.clear()
-            msg.push_byte(MSG_MAIL)
-            if p.mail.write(now_ns, MAIL_BUDGET, mut msg) != 0 { p.post(fd, msg, mut scratch.tx) }
+            for _ in 0..mail_packets {
+                msg.clear()
+                msg.push_byte(MSG_MAIL)
+                if p.mail.write(now_ns, MAIL_BUDGET, mut msg) == 0 { break }
+                p.post(fd, msg, mut scratch.tx)
+            }
         }
     }
     for p in mut s.sessions {

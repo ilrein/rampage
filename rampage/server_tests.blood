@@ -57,6 +57,10 @@ priv fn leave_first(mut clients: [rampage.Client], socks: [std.os.Fd]) needs { s
     clients[0].leave(socks[0])
 }
 
+priv fn ask_who(mut clients: [rampage.Client], socks: [std.os.Fd], ids: [u32]) needs { std.sys.Net } {
+    clients[0].who(socks[0], ids)
+}
+
 priv fn stands_at(w: rampage.World, e: rampage.Seen) -> bool {
     let .Some(at) = w.find(e.id) else { return false }
     w.entities[at].x == e.x && w.entities[at].y == e.y
@@ -66,7 +70,7 @@ priv fn pass_for(character: u64, expires: u64) -> rampage.Grant needs { std.sys.
     let random: [u8; 64] = [0; 64]
     let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM)?
     for i in 0..64u64 { random[i] = fresh[i] }
-    rampage.Grant.issue(SERVICE_KEY, random, character, 1, expires)
+    rampage.Grant.issue(SERVICE_KEY, random, character, rampage.Name.of(std.bytes.of_str("Player $character")), 1, expires)
 }
 
 priv fn client(addr: std.sys.SocketAddr, character: u64) -> rampage.Client needs { std.sys.Random } fails { std.os.Errno } {
@@ -93,6 +97,13 @@ test "players join, walk, talk and come back through heavy packet loss" (seed: u
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 3, max_jitter_ns: 120_000_000 })
         play(mut server, mut db, fd, mut clients, socks, rampage.Input { dx: 10 }, 100)
         for c in clients { assert c.phase == .Playing }
+        // Everyone can find out who the others are, sooner or later.
+        let ids = [clients[0].entity, clients[1].entity, 999]
+        for _ in 0..60 {
+            ask_who(mut clients, socks, ids)
+            play(mut server, mut db, fd, mut clients, socks, rampage.Input {}, 1)
+        }
+        assert clients[0].names.lookup(ids[1]) == .Some(rampage.Name.of(b"Player 2")) && clients[0].names.len() == 2
         // Only those already in the world hear what is said in it, so speak once both are.
         for n in 0..10u8 { assert clients[0].mail.queue(rampage.LANE_CHAT, [n]) is .Yes }
         play(mut server, mut db, fd, mut clients, socks, rampage.Input { dx: 10 }, 40)

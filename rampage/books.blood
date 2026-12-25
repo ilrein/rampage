@@ -90,6 +90,11 @@ priv fn Books.edit(mut b: Books, character: u64, f: |mut Book| -> ()) {
 /// Whether `character` is online or still has something to store.
 pub fn Books.is_known(b: Books, character: u64) -> bool { b.pages.contains(character) }
 
+/// The version the database holds, 0 if `character` isn't here.
+pub fn Books.version_of(b: Books, character: u64) -> u64 {
+    if b.pages.get_view(character) is .Some(p) { p.version } else { 0 }
+}
+
 /// Asks for `character`. Answers `false` while they are online here: `leave` them first.
 pub fn Books.want(mut b: Books, character: u64) -> bool {
     match b.page_of(character) {

@@ -128,6 +128,6 @@ pub fn Desk.log_in(d: Desk, name: str, password: str, from: str) -> Pass
     for i in 0..rampage.GRANT_RANDOM { seed[i] = bytes[i] }
     let unix = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000
     let expires = unix + d.config.ticket_seconds
-    let grant = rampage.Grant.issue(d.config.service_key, seed, account.character, d.config.server, expires)
+    let grant = rampage.Grant.issue(d.config.service_key, seed, account.character, rampage.Name.of(std.bytes.of_str(account.name)), d.config.server, expires)
     Pass { grant, server: d.config.server, expires }
 }

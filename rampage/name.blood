@@ -1,0 +1,50 @@
+/// What a character is called. The login service decides, and the ticket carries it from server to server.
+namespace rampage
+
+pub const MAX_NAME: u64 = 20
+
+/// Up to 20 printable ASCII characters. Fixed in size, so it can travel in a ticket.
+@derive(Copy, Eq)
+pub struct Name {
+    priv letters: [u8; 20] = [0; 20],
+    priv len: u8 = 0,
+}
+
+/// `text` as a name. Whatever is beyond 20 bytes is cut off, and what isn't printable becomes `?`.
+pub fn Name.of(text: [u8]) -> Name {
+    let n = Name {}
+    for i in 0..std.num.min(text.len(), MAX_NAME) {
+        n.letters[i] = if text[i] >= 32 && text[i] < 127 { text[i] } else { 63 }
+        n.len += 1
+    }
+    n
+}
+
+pub fn Name.is_empty(n: Name) -> bool { n.len == 0 }
+
+pub fn Name.text(n: Name) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(n.letters[..n.len.to_u64()])
+    b.into_str_lossy()
+}
+
+/// The form that names are compared in: `Ada` and `ada` are the same person.
+pub fn Name.folded(n: Name) -> Name {
+    let f = n
+    for i in 0..f.len.to_u64() { if f.letters[i] >= 65 && f.letters[i] <= 90 { f.letters[i] += 32 } }
+    f
+}
+
+/// Appends the length and the letters.
+pub fn Name.push(n: Name, mut out: std.bytes.Bytes) {
+    out.push_byte(n.len)
+    out.push_bytes(n.letters[..n.len.to_u64()])
+}
+
+/// Reads what `push` wrote at `d[at]`, and answers where it ends.
+pub fn Name.read(d: [u8], at: u64) -> Option<(Name, u64)> {
+    if at >= d.len() { return .None }
+    let len = d[at].to_u64()
+    if len > MAX_NAME || d.len() - at - 1 < len { return .None }
+    .Some((Name.of(d[at + 1..at + 1 + len]), at + 1 + len))
+}

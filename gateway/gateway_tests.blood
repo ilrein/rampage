@@ -306,7 +306,7 @@ test "a browser logs in through the accounts service and plays with its grant" {
         collect(form, mut b)
         assert b.to_str()? == "HTTP/1.1 200 OK\r\n\r\nyes" && g.connections() == 0
 
-        let grant = rampage.Grant.issue(KEY, [3; 64], 77, 1, rampage.unix_now() + 60)
+        let grant = rampage.Grant.issue(KEY, [3; 64], 77, rampage.Name.of(b"Ada"), 1, rampage.unix_now() + 60)
         let hello = std.bytes.Bytes.new()
         grant.encode(mut hello)
         let first: Vec<u8> = [gateway.WITH_GRANT]

@@ -16,13 +16,13 @@ priv fn counting64(from: u64) -> [u8; 64] {
 }
 
 priv fn grant() -> rampage.Grant {
-    rampage.Grant.issue(counting32(), counting64(100), 0x1122_3344_5566_7788, 7, EXPIRES)
+    rampage.Grant.issue(counting32(), counting64(100), 0x1122_3344_5566_7788, rampage.Name.of(b"Ada"), 7, EXPIRES)
 }
 
 test "tickets, keys and packets match an independent implementation" {
     // Expected bytes computed with Python's `cryptography` (OpenSSL) from the same inputs.
     let g = grant()
-    assert std.enc.hex_str(g.ticket) == "010700000000d2496b000000008c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3e54de2f456124e308d28a531b3eade270430a46d0cf8cbf3a3aa9e44ed9bd8fcced0d907fa873816391870d76c5056cec067d72439e94b2adea4fe24eb115615"
+    assert std.enc.hex_str(g.ticket) == "020700000000d2496b000000008c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3e54de2f456124e308d28a531b3eade270430a46d0cf8cbf3a3aa9e44ed9bd8fcced0d907fa873816391870d76c5056ce1db82ee86d09c9e3c9bfa2a2e07409a76a706881c946bc160f8e1de57c3a89dd11c4ecc8e0"
     let k = rampage.SessionKeys.derive(g.session, g.secret, 0xc0, 0x5a)
     assert std.enc.hex_str(k.proof) == "ed973217c85f4fb68b104a2bcb623b7d"
     let s = rampage.Sealer.new(k.to_server, k.id)
@@ -37,7 +37,7 @@ test "a whole login: both ends get the same keys and can talk" {
     assert sent.len() == rampage.GRANT_BYTES
     let .Some(mine) = rampage.Grant.decode(sent) else { std.test.fail_msg("grant"); return }
     let .Some(t) = rampage.Ticket.open(counting32(), 7, NOW, mine.ticket) else { std.test.fail_msg("ticket"); return }
-    assert t.character == 0x1122_3344_5566_7788 && t.session == mine.session && t.expires == EXPIRES
+    assert t.character == 0x1122_3344_5566_7788 && t.name.text() == "Ada" && t.session == mine.session && t.expires == EXPIRES
     let client = rampage.SessionKeys.derive(mine.session, mine.secret, 1, 2)
     let server = rampage.SessionKeys.derive(t.session, t.secret, 1, 2)
     assert server.proves(client.proof)
@@ -86,16 +86,16 @@ test "a proof fits one ticket, one cookie and one salt" {
 test "a ticket works once, and spent tickets are forgotten after they expire" {
     let spent = rampage.SpentTickets.new()
     for i in 0..20u64 {
-        let t = rampage.Ticket { character: 1, session: i, expires: 100 + i, secret: [0; 32] }
+        let t = rampage.Ticket { character: 1, name: rampage.Name.of(b""), session: i, expires: 100 + i, secret: [0; 32] }
         assert spent.spend(t, 50)
         assert !spent.spend(t, 51)
     }
     assert spent.len() == 20
-    let later = rampage.Ticket { character: 1, session: 1000, expires: 300, secret: [0; 32] }
+    let later = rampage.Ticket { character: 1, name: rampage.Name.of(b""), session: 1000, expires: 300, secret: [0; 32] }
     assert spent.spend(later, 200)
     assert spent.len() == 1
-    assert !spent.spend(rampage.Ticket { character: 1, session: 2000, expires: 200, secret: [0; 32] }, 200)
+    assert !spent.spend(rampage.Ticket { character: 1, name: rampage.Name.of(b""), session: 2000, expires: 200, secret: [0; 32] }, 200)
     // The clock goes back. A forgotten ticket must not work a second time.
-    let old = rampage.Ticket { character: 1, session: 5, expires: 105, secret: [0; 32] }
+    let old = rampage.Ticket { character: 1, name: rampage.Name.of(b""), session: 5, expires: 105, secret: [0; 32] }
     assert !spent.spend(old, 60)
 }

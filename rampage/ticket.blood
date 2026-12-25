@@ -18,19 +18,19 @@
 /// Nothing here does I/O: the caller passes in the time and the random bytes.
 namespace rampage
 
-pub const TICKET_BYTES: u64 = 101
+pub const TICKET_BYTES: u64 = 122
 /// How much randomness `Grant.issue` needs. It must come from `std.sys.Random`, fresh every time.
 pub const GRANT_RANDOM: u64 = 64
-pub const GRANT_BYTES: u64 = 141
-priv const TICKET_VERSION: u8 = 1
+pub const GRANT_BYTES: u64 = 162
+priv const TICKET_VERSION: u8 = 2
 /// The readable part: version, server, expiry, salt. It is authenticated, not hidden.
 priv const TICKET_HEAD: u64 = 37
-priv const TICKET_SECRETS: u64 = 48
+priv const TICKET_SECRETS: u64 = 69
 
 /// What the login service hands to a player who has proved who they are. Send it only over HTTPS.
 pub struct Grant {
     /// Goes to the game server as is; the client can't read or change it.
-    ticket: [u8; 101],
+    ticket: [u8; 122],
     /// Random, and independent of the player's address, so a phone that changes networks keeps it.
     session: u64,
     /// Never goes over the game's own connection.
@@ -41,6 +41,8 @@ pub struct Grant {
 pub struct Ticket {
     /// The permanent character id, not the id of its entity in one zone.
     character: u64,
+    /// What others know the character by.
+    name: Name,
     session: u64,
     /// Unix seconds.
     expires: u64,
@@ -68,10 +70,10 @@ priv fn ticket_key(service_key: [u8; 32], salt: [u8]) -> [u8; 32] {
     key
 }
 
-/// Makes a ticket that lets `character` into the game server numbered `server` until `expires` (Unix
+/// Makes a ticket that lets `character`, known as `name`, into the game server numbered `server` until `expires` (Unix
 /// seconds). Keep it short, about a minute: a ticket can't be recalled.
 pub fn Grant.issue(
-    service_key: [u8; 32], random: [u8; 64], character: u64, server: u32, expires: u64,
+    service_key: [u8; 32], random: [u8; 64], character: u64, name: Name, server: u32, expires: u64,
 ) -> Grant {
     let session = std.bytes.load_u64_le(random, 0)
     let secret: [u8; 32] = [0; 32]
@@ -85,13 +87,15 @@ pub fn Grant.issue(
     let head: [u8; 37] = [0; 37]
     for i in 0..TICKET_HEAD { head[i] = out.view_of()[i] }
 
-    let plain: [u8; 48] = [0; 48]
+    let plain: [u8; 69] = [0; 69]
     defer std.mem.volatile_zero(mut plain)
     for i in 0..8u64 {
         plain[i] = (character >> (8 * i)).to_u8()
         plain[8 + i] = random[i]
     }
     for i in 0..32u64 { plain[16 + i] = secret[i] }
+    plain[48] = name.len
+    for i in 0..MAX_NAME { plain[49 + i] = name.letters[i] }
 
     let key = ticket_key(service_key, random[40..64])
     defer std.mem.volatile_zero(mut key)
@@ -99,7 +103,7 @@ pub fn Grant.issue(
     try { std.crypto.chacha20_poly1305_seal(key, nonce, head, plain, mut out)? } catch {
         std.crypto.AeadSealError.InputTooLong => { assert false } // a ticket is far below the cipher's limit
     }
-    let ticket: [u8; 101] = [0; 101]
+    let ticket: [u8; 122] = [0; 122]
     for i in 0..TICKET_BYTES { ticket[i] = out.view_of()[i] }
     Grant { ticket, session, secret }
 }
@@ -114,7 +118,7 @@ pub fn Grant.encode(g: Grant, mut out: std.bytes.Bytes) {
 
 pub fn Grant.decode(d: [u8]) -> Option<Grant> {
     if d.len() != GRANT_BYTES { return .None }
-    let ticket: [u8; 101] = [0; 101]
+    let ticket: [u8; 122] = [0; 122]
     let secret: [u8; 32] = [0; 32]
     for i in 0..TICKET_BYTES { ticket[i] = d[i] }
     for i in 0..32u64 { secret[i] = d[TICKET_BYTES + 8 + i] }
@@ -131,7 +135,7 @@ pub fn Ticket.open(service_key: [u8; 32], server: u32, now: u64, d: [u8]) -> Opt
     let key = ticket_key(service_key, d[13..TICKET_HEAD])
     defer std.mem.volatile_zero(mut key)
     let nonce: [u8; 12] = [0; 12]
-    let plain: [u8; 48] = [0; 48]
+    let plain: [u8; 69] = [0; 69]
     defer std.mem.volatile_zero(mut plain)
     let ok = try {
         std.crypto.chacha20_poly1305_open_into(
@@ -142,8 +146,10 @@ pub fn Ticket.open(service_key: [u8; 32], server: u32, now: u64, d: [u8]) -> Opt
     if !ok { return .None }
     let secret: [u8; 32] = [0; 32]
     for i in 0..32u64 { secret[i] = plain[16 + i] }
+    let len = std.num.min(plain[48].to_u64(), MAX_NAME)
     .Some(Ticket {
         character: std.bytes.load_u64_le(plain, 0),
+        name: Name.of(plain[49..49 + len]),
         session: std.bytes.load_u64_le(plain, 8),
         expires,
         secret,

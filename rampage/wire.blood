@@ -1,4 +1,4 @@
-/// The wire format, version 3. Everything here reads bytes that anyone on the internet may have sent,
+/// The wire format, version 4. Everything here reads bytes that anyone on the internet may have sent,
 /// so decoders answer `None` for whatever they don't recognise and never trap.
 ///
 /// A connection starts in the clear: `Hello`, `Challenge` and `Login` (see ticket.blood for why). From
@@ -6,7 +6,7 @@
 /// is. Numbers are little-endian.
 namespace rampage
 
-pub const PROTOCOL: u16 = 3
+pub const PROTOCOL: u16 = 4
 /// Fits the smallest path MTU we care about (IPv6's 1280) with room for the headers.
 pub const MAX_DATAGRAM: u64 = 1200
 /// What is left of a datagram for the message inside.
@@ -15,14 +15,14 @@ pub const MAX_PAYLOAD: u64 = MAX_DATAGRAM - SEAL_OVERHEAD
 /// `Hello` is padded to be longer than `Challenge`, so a forged source address gains an attacker
 /// nothing: we never answer a stranger with more bytes than they sent.
 priv const HELLO_BYTES: u64 = 13
-priv const LOGIN_BYTES: u64 = 134
+priv const LOGIN_BYTES: u64 = 155
 
 /// What is sent before there are keys. Only the ticket in a `Login` says who someone is.
 @derive(Copy)
 pub enum Handshake {
     Hello { version: u16 },
     Challenge { cookie: u64 },
-    Login { cookie: u64, salt: u64, ticket: [u8; 101], proof: [u8; 16] },
+    Login { cookie: u64, salt: u64, ticket: [u8; 122], proof: [u8; 16] },
 }
 
 pub fn encode_hello(mut out: std.bytes.Bytes) {
@@ -52,7 +52,7 @@ pub fn Handshake.decode(d: [u8]) -> Option<Handshake> {
     if n == HELLO_BYTES && d[0] == 1 { return .Some(.Hello { version: std.bytes.load_u16_le(d, 1) }) }
     if n == 9 && d[0] == 17 { return .Some(.Challenge { cookie: std.bytes.load_u64_le(d, 1) }) }
     if n == LOGIN_BYTES && d[0] == 2 {
-        let ticket: [u8; 101] = [0; 101]
+        let ticket: [u8; 122] = [0; 122]
         let proof: [u8; 16] = [0; 16]
         for i in 0..TICKET_BYTES { ticket[i] = d[17 + i] }
         for i in 0..16u64 { proof[i] = d[17 + TICKET_BYTES + i] }
@@ -67,10 +67,16 @@ pub const MSG_MOVE: u8 = 3
 pub const MSG_LEAVE: u8 = 4
 /// Guaranteed messages, in either direction; see `reliable.blood`.
 pub const MSG_MAIL: u8 = 5
+/// Asks what entities are called. It may get lost, and so may the answer: ask again.
+pub const MSG_WHO: u8 = 6
 pub const MSG_WELCOME: u8 = 18
 pub const MSG_SNAPSHOT: u8 = 19
 pub const MSG_BYE: u8 = 20
 pub const MSG_MOVED: u8 = 21
+/// Answers `MSG_WHO`, for the entities that are here and have a name.
+pub const MSG_NAMES: u8 = 22
+/// How many entities one `MSG_WHO` may ask about.
+pub const MAX_WHO: u64 = 40
 pub const MOVED_HEAD: u64 = 19
 
 /// What a player holds down. Sent every client tick, so a lost packet is repaired by the next.
@@ -116,6 +122,8 @@ pub enum FromServer {
     /// Only the header: `apply_snapshot` reads the rest, given the view at tick `base`.
     Snapshot { tick: u32, base: u32, last_seq: u32 },
     Mail,
+    /// `read_names` reads the rest.
+    Names,
     Bye { why: Goodbye },
     /// The character is stored and ready at the server at `to`. The `Grant` for it follows, from
     /// `MOVED_HEAD` on.
@@ -127,6 +135,8 @@ pub enum FromClient {
     /// `ack` is the tick of the newest snapshot the client has, 0 for none.
     Move { ack: u32, input: Input },
     Mail,
+    /// Entity ids follow, four bytes each.
+    Who,
     Leave,
 }
 
@@ -149,6 +159,7 @@ pub fn FromClient.decode(d: [u8]) -> Option<FromClient> {
         return .Some(.Move { ack: std.bytes.load_u32_le(d, 1), input })
     }
     if d[0] == MSG_MAIL { return .Some(.Mail) }
+    if d[0] == MSG_WHO && d.len() % 4 == 1 && d.len() <= 1 + 4 * MAX_WHO { return .Some(.Who) }
     if d[0] == MSG_LEAVE && d.len() == 1 { return .Some(.Leave) }
     .None
 }
@@ -214,6 +225,7 @@ pub fn FromServer.decode(d: [u8]) -> Option<FromServer> {
         })
     }
     if d[0] == MSG_MAIL { return .Some(.Mail) }
+    if d[0] == MSG_NAMES { return .Some(.Names) }
     if d[0] == MSG_MOVED && n == MOVED_HEAD + GRANT_BYTES { return .Some(.Moved { to: load_addr(d, 1) }) }
     if d[0] == MSG_BYE && n == 2 {
         for why in [Goodbye.Left, .LoggedInElsewhere, .TryAgainLater, .Full] {
@@ -221,6 +233,24 @@ pub fn FromServer.decode(d: [u8]) -> Option<FromServer> {
         }
     }
     .None
+}
+
+pub fn encode_who(ids: [u32], mut out: std.bytes.Bytes) requires ids.len() <= MAX_WHO {
+    out.clear()
+    out.push_byte(MSG_WHO)
+    for id in ids { out.push_u32_le(id) }
+}
+
+/// The names in a `Names` message, by entity id. What is damaged ends the list.
+pub fn read_names(d: [u8]) -> Vec<(u32, Name)> {
+    let all: Vec<(u32, Name)> = []
+    let at: u64 = 1
+    while d.len() >= at + 5 {
+        let .Some((name, end)) = Name.read(d, at + 4) else { break }
+        all.push((std.bytes.load_u32_le(d, at), name))
+        at = end
+    }
+    all
 }
 
 /// Whether sequence number `a` comes after `b`, across the wrap at 2^32.
