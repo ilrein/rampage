@@ -3,13 +3,9 @@
 /// `None` for whatever it doesn't recognise and never traps.
 namespace rampage
 
-pub const PROTOCOL: u16 = 1
+pub const PROTOCOL: u16 = 2
 /// Fits the smallest path MTU we care about (IPv6's 1280) with room for the headers.
 pub const MAX_DATAGRAM: u64 = 1200
-priv const SNAPSHOT_HEADER: u64 = 11
-priv const ENTITY_BYTES: u64 = 16
-/// How many entities one snapshot can carry.
-pub const MAX_VISIBLE: u64 = 74
 /// `Hello` is padded to the size of `Challenge`, so a forged source address gains an attacker
 /// nothing: we never answer a stranger with more bytes than they sent.
 priv const HELLO_BYTES: u64 = 13
@@ -38,15 +34,17 @@ pub struct Seen {
 pub enum FromClient {
     Hello { version: u16 },
     Join { token: u64 },
-    Move { token: u64, input: Input },
+    /// `ack` is the tick of the newest snapshot the client has, 0 for none.
+    Move { token: u64, ack: u32, input: Input },
     Leave { token: u64 },
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum FromServer {
     Challenge { token: u64 },
     Welcome { entity: u32, tick_hz: u16 },
-    Snapshot { tick: u32, last_seq: u32, seen: Vec<Seen> },
+    /// Only the header: `apply_snapshot` reads the rest, given the view at tick `base`.
+    Snapshot { tick: u32, base: u32, last_seq: u32 },
 }
 
 pub fn FromClient.encode(m: FromClient, mut out: std.bytes.Bytes) {
@@ -61,9 +59,10 @@ pub fn FromClient.encode(m: FromClient, mut out: std.bytes.Bytes) {
             out.push_byte(2)
             out.push_u64_le(token)
         }
-        .Move { token, input } => {
+        .Move { token, ack, input } => {
             out.push_byte(3)
             out.push_u64_le(token)
+            out.push_u32_le(ack)
             out.push_u32_le(input.seq)
             out.push_byte(input.dx.to_u8())
             out.push_byte(input.dy.to_u8())
@@ -84,14 +83,14 @@ pub fn FromClient.decode(d: [u8]) -> Option<FromClient> {
         .Some(.Hello { version: std.bytes.load_u16_le(d, 1) })
     } else if tag == 2 && n == 9 {
         .Some(.Join { token: std.bytes.load_u64_le(d, 1) })
-    } else if tag == 3 && n == 16 {
+    } else if tag == 3 && n == 20 {
         let input = Input {
-            seq: std.bytes.load_u32_le(d, 9),
-            dx: d[13].to_i8(),
-            dy: d[14].to_i8(),
-            buttons: d[15],
+            seq: std.bytes.load_u32_le(d, 13),
+            dx: d[17].to_i8(),
+            dy: d[18].to_i8(),
+            buttons: d[19],
         }
-        .Some(.Move { token: std.bytes.load_u64_le(d, 1), input })
+        .Some(.Move { token: std.bytes.load_u64_le(d, 1), ack: std.bytes.load_u32_le(d, 9), input })
     } else if tag == 4 && n == 9 {
         .Some(.Leave { token: std.bytes.load_u64_le(d, 1) })
     } else {
@@ -112,24 +111,6 @@ pub fn encode_welcome(entity: u32, tick_hz: u16, mut out: std.bytes.Bytes) {
     out.push_u16_le(tick_hz)
 }
 
-/// Starts a snapshot of `count` entities; follow it with that many `push_seen`.
-pub fn begin_snapshot(tick: u32, last_seq: u32, count: u64, mut out: std.bytes.Bytes)
-    requires count <= MAX_VISIBLE {
-    out.clear()
-    out.push_byte(19)
-    out.push_u32_le(tick)
-    out.push_u32_le(last_seq)
-    out.push_u16_le(count.to_u16())
-}
-
-pub fn push_seen(e: Seen, mut out: std.bytes.Bytes) {
-    out.push_u32_le(e.id)
-    out.push_u16_le(e.kind)
-    out.push_u16_le(e.hp)
-    out.push_u32_le(e.x.to_u32())
-    out.push_u32_le(e.y.to_u32())
-}
-
 pub fn FromServer.decode(d: [u8]) -> Option<FromServer> {
     let n = d.len()
     if n == 0 { return .None }
@@ -140,21 +121,14 @@ pub fn FromServer.decode(d: [u8]) -> Option<FromServer> {
     if tag == 18 && n == 7 {
         return .Some(.Welcome { entity: std.bytes.load_u32_le(d, 1), tick_hz: std.bytes.load_u16_le(d, 5) })
     }
-    if tag != 19 || n < SNAPSHOT_HEADER { return .None }
-    let count = std.bytes.load_u16_le(d, 9).to_u64()
-    if count > MAX_VISIBLE || n != SNAPSHOT_HEADER + count * ENTITY_BYTES { return .None }
-    let seen = Vec.with_capacity<Seen>(count)
-    for i in 0..count {
-        let at = SNAPSHOT_HEADER + i * ENTITY_BYTES
-        seen.push(Seen {
-            id: std.bytes.load_u32_le(d, at),
-            kind: std.bytes.load_u16_le(d, at + 4),
-            hp: std.bytes.load_u16_le(d, at + 6),
-            x: std.bytes.load_u32_le(d, at + 8).to_i32(),
-            y: std.bytes.load_u32_le(d, at + 12).to_i32(),
+    if tag == 19 && n >= 15 {
+        return .Some(.Snapshot {
+            tick: std.bytes.load_u32_le(d, 1),
+            base: std.bytes.load_u32_le(d, 5),
+            last_seq: std.bytes.load_u32_le(d, 9),
         })
     }
-    .Some(.Snapshot { tick: std.bytes.load_u32_le(d, 1), last_seq: std.bytes.load_u32_le(d, 5), seen: move seen })
+    .None
 }
 
 /// Whether sequence number `a` comes after `b`, across the wrap at 2^32.

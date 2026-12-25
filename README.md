@@ -52,10 +52,13 @@ server and load-test bots.
   never where they are. A modified client can't teleport.
 - **A fixed tick**, 20 a second by default. Each tick drops silent players, runs the game's rules and
   sends one snapshot to every player. If the server falls far behind, it skips ticks and counts them.
-- **UDP, with nothing resent.** Every snapshot is complete and every input repeats what is held down,
-  so the next packet repairs a lost one.
 - **Only what is near.** A grid finds the entities within view. In a crowd, a player gets the closest
-  74, which is what fits in one 1,200-byte packet.
+  200, and those in the far half of the view move at a quarter of the rate.
+- **Only what changed.** Each snapshot is the difference from an older one that the player confirmed
+  receiving. Nothing is resent: after a lost packet, the next snapshot builds on something older. Each
+  is one packet of at most 1,200 bytes, and what doesn't fit waits for the next.
+- **Every core.** The game's rules run on one thread, so they stay simple. Then all cores build and send
+  the snapshots.
 - **Joining takes a round trip.** The server answers `Hello` with a token derived from a secret and the
   sender's address, and stores nothing until that token comes back. Forged addresses can't join, fill
   memory or turn the server into a traffic amplifier.
@@ -66,23 +69,22 @@ packet in three and delaying the rest by up to 120 ms.
 
 ## How fast is it?
 
-Measured on 25 December 2026 on a 4-core cloud machine, with bots on the same machine, at 20 ticks a
-second. The server uses one core.
+Measured on 25 December 2026 on a 4-core cloud machine, with the bots on the same machine, at 20 ticks a
+second. 100% means one full core.
 
-| Players | Field | Server CPU (of one core) | Sent | Ticks skipped |
+| Players | Field | Server CPU | Sent per player | Ticks skipped |
 |---|---|---|---|---|
-| 1,000 | 1 km × 1 km | 9% | 17 Mbit/s | none |
-| 1,000 | 100 m × 100 m | 54% | 190 Mbit/s | none |
-| 2,000 | 100 m × 100 m | 91% | 167 Mbit/s | 85 in 10.6 s: overloaded |
+| 1,000 | 1 km × 1 km | 15% | 5 kbit/s | none |
+| 1,000 | 100 m × 100 m | 72% | 150 kbit/s | none |
+| 2,000 | 100 m × 100 m | 183% | 175 kbit/s | none |
 
-So players spread out are cheap, and crowds are the problem to solve. These are single short runs over
-loopback, not the internet.
+The first version, which used one core and sent everything every time, could not keep up with the last
+row. These are single short runs over loopback, not the internet.
 
 ## What's next
 
-1. **Crowds:** send only what changed, update distant entities less often, and build snapshots on
-   several cores.
-2. **Saved characters:** accounts and persistence, probably on PostgreSQL.
+1. **Guaranteed messages:** chat, trades and loot, which must arrive.
+2. **Saved characters:** log in, leave, and come back where you were.
 3. **Encryption:** tokens and inputs travel in the clear today, so someone on the network path can
    read or take over a session.
 4. **More than one zone:** split the world over several processes and hand players between them.
