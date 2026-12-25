@@ -1,0 +1,15 @@
+/// `accounts`: names, passwords and login tickets. `Directory` is where accounts are kept, in memory
+/// (for tests) or in a SQL database; `Desk` signs players up and in; `accounts.main` serves it over
+/// HTTP.
+Package {
+    name: "accounts"
+    version: "0.1.0"
+    entry: "accounts.main"
+    caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "rampage", caps: [.Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

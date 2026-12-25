@@ -1,0 +1,148 @@
+namespace accounts.tests
+
+priv const KEY: [u8; 32] = [5; 32]
+
+/// Cheap hashes, and limits small enough to reach.
+priv fn config() -> accounts.Config {
+    accounts.Config {
+        service_key: KEY,
+        server: 3,
+        cost: accounts.Cost { mem_kib: 8, passes: 1 },
+        logins: accounts.Rate { burst: 6, every_s: 10 },
+        sign_ups: accounts.Rate { burst: 3, every_s: 100 },
+        wrong_passwords: accounts.Rate { burst: 4, every_s: 60 },
+    }
+}
+
+priv fn refused(move r: Result<accounts.Pass, accounts.Refused>) -> Option<accounts.Refused> { r.err() }
+
+test "stored passwords match other Argon2 libraries" {
+    // Made with Python's argon2-cffi (the reference C code), at the cost we use by default.
+    let theirs = "$$argon2id$$v=19$$m=19456,t=2,p=1$$CQkJCQkJCQkJCQkJCQkJCQ$$xd3MhQZCiUQxm9nv0TyrduT0a9XXbgmkqnqnEKgAKq8"
+    let salt: [u8; 16] = [9; 16]
+    assert accounts.hash_password("correct horse", salt, accounts.Cost {}) == .Some(theirs.clone())
+    assert accounts.password_matches("correct horse", theirs)
+    assert !accounts.password_matches("correct horsf", theirs)
+}
+
+test "a damaged record matches nothing and never traps" {
+    let salt: [u8; 16] = [1; 16]
+    let .Some(good) = accounts.hash_password("password", salt, accounts.Cost { mem_kib: 8, passes: 1 }) else { assert false; return }
+    assert accounts.password_matches("password", good)
+    for i in 0..good.len() { assert !accounts.password_matches("password", good[0..i]) }
+    for bad in ["", "$$$$$$$$$$", "$$argon2id$$v=19$$m=4000000000,t=1,p=1$$AAAA$$AAAA", "$$argon2id$$v=19$$m=8,t=0,p=1$$AQEBAQEBAQE$$AAAA"] {
+        assert !accounts.password_matches("password", bad)
+    }
+}
+
+test "names are plain and passwords have limits" {
+    for good in ["bob", "Bob_the-3rd", "aaaaaaaaaaaaaaaaaaaa"] { assert accounts.name_ok(good) }
+    for bad in ["", "bo", "aaaaaaaaaaaaaaaaaaaaa", "bob smith", "bób", "bob\n", "a'b--"] { assert !accounts.name_ok(bad) }
+    assert !accounts.password_ok("1234567") && accounts.password_ok("12345678")
+}
+
+test "a limit allows a burst, then one at a time" {
+    let l = accounts.Limit.new(accounts.Rate { burst: 3, every_s: 10 }, 2, std.crypto.SipKey.from_bytes([1; 16]))
+    let s: u64 = 1_000_000_000
+    for _ in 0..3 { assert l.take("a", 100 * s) == 0 }
+    assert l.take("a", 100 * s) == 10
+    assert l.take("a", 109 * s) == 1
+    assert l.take("a", 110 * s) == 0 && l.take("a", 110 * s) == 10
+    l.give_back("a")
+    assert l.take("a", 110 * s) == 0
+    // Full: a third key waits, until one of the others has all its tries back and is forgotten.
+    assert l.take("b", 110 * s) == 0 && l.take("c", 110 * s) > 0
+    assert l.take("c", 200 * s) == 0
+}
+
+/// What every directory must do.
+priv fn conforms() needs { accounts.Directory } fails { accounts.Taken, accounts.Unavailable } {
+    assert accounts.Directory.find("Bob")?.is_none()
+    accounts.Directory.add(accounts.Account { name: "Bob", password: "x", character: 0x7fff_ffff_ffff_ffff })?
+    let taken = try {
+        accounts.Directory.add(accounts.Account { name: "bOB", password: "y", character: 2 })?
+        false
+    } catch { accounts.Taken { .. } => true, _ => ? }
+    assert taken
+    let .Some(a) = accounts.Directory.find("BOB")? else { assert false; return }
+    assert a.name == "Bob" && a.password == "x" && a.character == 0x7fff_ffff_ffff_ffff
+}
+
+test "accounts are kept in memory" {
+    provide { accounts.Memory } { conforms()? }
+}
+
+test "accounts are kept in SQLite" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, accounts.Sql } {
+        accounts.create_tables()?
+        accounts.create_tables()?
+        conforms()?
+    }
+}
+
+test "a player signs up, logs in, and the game server accepts the ticket" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, accounts.Memory } {
+        let desk = accounts.Desk.open(config())?
+        defer accounts.Desk.close(move desk)
+        desk.sign_up("Bob", "correct horse", "home")?
+        let pass = desk.log_in("bob", "correct horse", "home")?
+        let now = pass.expires - 60
+        let .Some(t) = rampage.Ticket.open(KEY, 3, now, pass.grant.ticket) else { assert false; return }
+        assert t.session == pass.grant.session && t.character != 0
+        let .Some(again) = rampage.Ticket.open(KEY, 3, now, desk.log_in("Bob", "correct horse", "home")?.grant.ticket) else { assert false; return }
+        assert again.character == t.character && again.session != t.session
+
+        assert refused(move try desk.log_in("bob", "wrong horse", "home")) == .Some(.Wrong)
+        assert refused(move try desk.log_in("eve", "correct horse", "home")) == .Some(.Wrong)
+        assert (try desk.sign_up("BOB", "another one", "home")) is .Err(.Taken)
+        assert (try desk.sign_up("b", "another one", "home")) is .Err(.BadName)
+        assert (try desk.sign_up("bobby", "short", "home")) is .Err(.BadPassword)
+    }
+}
+
+test "guessing is stopped per address and per name" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, accounts.Memory } {
+        let desk = accounts.Desk.open(config())?
+        defer accounts.Desk.close(move desk)
+        desk.sign_up("Bob", "correct horse", "home")?
+        // Right passwords never use up the name's tries.
+        for i in 0..6u64 { let _ = desk.log_in("Bob", "correct horse", "a")? }
+        assert refused(move try desk.log_in("Bob", "correct horse", "a")) == .Some(.TooMany { wait_s: 10 })
+        // A guesser with many addresses, whatever capitals they use.
+        for i in 0..4u64 { assert refused(move try desk.log_in("bOb", "my guess $i", "b$i")) == .Some(.Wrong) }
+        assert refused(move try desk.log_in("Bob", "correct horse", "home")) == .Some(.TooMany { wait_s: 60 })
+        std.sys.Clock.sleep(std.time.seconds(60))
+        let _ = desk.log_in("Bob", "correct horse", "home")?
+
+        for i in 0..2u64 { desk.sign_up("new$i", "correct horse", "home")? }
+        assert (try desk.sign_up("new3", "correct horse", "home")) is .Err(.TooMany { .. })
+    }
+}
+
+test "the web service answers each case" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, accounts.Memory } {
+        let desk = accounts.Desk.open(config())?
+        defer accounts.Desk.close(move desk)
+        provide { accounts.Web(desk) } {
+            let bob = r#"{"name": "Bob", "password": "correct horse"}"#
+            let wrong = r#"{"name": "Bob", "password": "wrong horse"}"#
+            let home = "X-Forwarded-For: 10.0.0.1, 2001:db8::1\r\n"
+            assert http.call(.Post, "/signup", home, bob).status == 201
+            assert http.call(.Post, "/signup", home, bob).status == 409
+            let ok = http.call(.Post, "/login", home, bob)
+            assert ok.status == 200 && ok.header("Cache-Control") == .Some("no-store")
+            assert http.call(.Post, "/login", home, wrong).status == 401
+            assert http.call(.Post, "/login", home, "{").status == 400
+            assert http.call(.Post, "/login", home, "").status == 400
+            assert http.call(.Get, "/login").status == 405
+            assert http.call(.Get, "/").status == 404
+            // The same /64 is the same caller; claiming other addresses in front changes nothing.
+            for i in 0..4u64 {
+                let _ = http.call(.Post, "/login", "X-Forwarded-For: 9.9.9.$i, 2001:db8::ffff:$i\r\n", bob)
+            }
+            let full = http.call(.Post, "/login", home, bob)
+            assert full.status == 429 && full.header("Retry-After") == .Some("10")
+            assert http.call(.Post, "/login", "X-Forwarded-For: 10.0.0.2\r\n", bob).status == 200
+        }
+    }
+}
