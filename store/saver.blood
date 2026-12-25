@@ -1,0 +1,156 @@
+/// Loads and saves on a task of its own, so the game's tick never waits for a database.
+namespace store
+
+/// What came of one `Saver.load` or `Saver.save`.
+@derive(Eq, Show)
+pub enum Answer {
+    Loaded { character: u64, saved: Option<Saved> },
+    LoadFailed { character: u64, why: str },
+    Saved { ticket: u64 },
+    /// Nothing in this save was written, because `character` has another owner now.
+    Stale { ticket: u64, character: u64 },
+    /// It may or may not have been written: save the same batch again.
+    SaveFailed { ticket: u64, why: str },
+}
+
+priv enum Job {
+    Load { character: u64 },
+    Save { ticket: u64, batch: Vec<Save> },
+}
+
+/// The game calls `load`, `save` and `collect`, which never wait. One other task calls `run`:
+///
+///     scope {
+///         let worker = fork { saver.run() }
+///         ..                       // the game
+///         saver.close()
+///         worker.join_ok()         // every save handed in is done now
+///     }
+///
+/// Jobs are done in the order they came, so a load sees every save handed in before it. The queue has
+/// no limit: hand in a character's next job only after the answer to the last one.
+pub struct Saver {
+    priv jobs: std.sync.Channel<Job>,
+    priv answers: std.sync.Channel<Answer>,
+}
+
+/// How many records one transaction may write when saves have queued up.
+priv const MERGE: u64 = 256
+priv const CLOSED: str = "the saver is closed"
+
+pub fn Saver.new() -> Saver {
+    Saver { jobs: std.sync.Channel.unbounded<Job>(), answers: std.sync.Channel.unbounded<Answer>() }
+}
+
+pub fn Saver.load(s: Saver, character: u64) {
+    if s.jobs.try_send(.Load { character }) is .Err(_) { s.answer(.LoadFailed { character, why: CLOSED }) }
+}
+
+/// Saves `batch` as one transaction. The answer carries `ticket`, any number you choose.
+pub fn Saver.save(s: Saver, ticket: u64, move batch: Vec<Save>) {
+    if s.jobs.try_send(.Save { ticket, batch: move batch }) is .Err(_) { s.answer(.SaveFailed { ticket, why: CLOSED }) }
+}
+
+/// The next answer, if there is one. Call it every tick until it gives `None`.
+pub fn Saver.collect(s: Saver) -> Option<Answer> { s.answers.try_recv().ok() }
+
+/// Takes no more work. `run` returns once it has done what's queued.
+pub fn Saver.close(s: Saver) { s.jobs.close() }
+
+pub fn Saver.release(move s: Saver) {
+    let Saver { jobs, answers } = move s
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+}
+
+/// Does the work. Give it a task of its own.
+pub fn Saver.run(s: Saver) needs { Store } {
+    let next: Option<Job> = s.wait()
+    while true {
+        let job = std.mem.replace(mut next, .None)
+        match move job {
+            .None => return
+            .Some(.Load { character }) => {
+                s.answer(load_now(character))
+                next = s.wait()
+            }
+            .Some(.Save { ticket, batch }) => {
+                let g = Group { records: move batch, saves: [] }
+                g.saves.push((ticket, g.records.len()))
+                next = s.gather(mut g)
+                s.save_group(g)
+                if next is .None { next = s.wait() }
+            }
+        }
+    }
+}
+
+/// The next job, or `None` once the saver is closed and nothing is queued.
+priv fn Saver.wait(s: Saver) -> Option<Job> {
+    try { .Some(s.jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+}
+
+priv fn Saver.answer(s: Saver, move a: Answer) { let _ = s.answers.try_send(move a) }
+
+/// Saves that go into one transaction.
+priv struct Group {
+    records: Vec<Save>,
+    /// Each save's ticket, and where its records end in `records`.
+    saves: Vec<(u64, u64)>,
+}
+
+/// Adds the saves that queued up meanwhile: one transaction for many is far cheaper than one each.
+/// Gives back the first job that can't join, which is a load, or another save of the same character.
+priv fn Saver.gather(s: Saver, mut g: Group) -> Option<Job> {
+    let characters: Set<u64> = Set.new()
+    for r in g.records { characters.insert(r.character) }
+    while g.records.len() < MERGE {
+        let .Some(job) = s.jobs.try_recv().ok() else { return .None }
+        match move job {
+            .Load { character } => return .Some(.Load { character })
+            .Save { ticket, batch } => {
+                for r in batch {
+                    if characters.contains(r.character) { return .Some(.Save { ticket, batch: move batch }) }
+                }
+                for r in move batch {
+                    characters.insert(r.character)
+                    g.records.push(move r)
+                }
+                g.saves.push((ticket, g.records.len()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn Saver.save_group(s: Saver, g: Group) needs { Store } {
+    let whole = save_now(0, g.records)
+    // One stale save refuses the whole transaction, so give each its own to find out which it was.
+    let split = whole is .Stale { .. } && g.saves.len() > 1
+    let start: u64 = 0
+    for (ticket, end) in g.saves {
+        s.answer(if split { save_now(ticket, g.records[start..end]) } else { with_ticket(whole, ticket) })
+        start = end
+    }
+}
+
+priv fn with_ticket(a: Answer, ticket: u64) -> Answer {
+    match a {
+        .Stale { character, .. } => .Stale { ticket, character }
+        .SaveFailed { why, .. } => .SaveFailed { ticket, why: why.clone() }
+        _ => .Saved { ticket }
+    }
+}
+
+priv fn save_now(ticket: u64, batch: [Save]) -> Answer needs { Store } {
+    try { Store.save(batch)?; .Saved { ticket } } catch {
+        Stale { character } => .Stale { ticket, character }
+        Unavailable { why } => .SaveFailed { ticket, why }
+    }
+}
+
+priv fn load_now(character: u64) -> Answer needs { Store } {
+    try { .Loaded { character, saved: Store.load(character)? } } catch {
+        Unavailable { why } => .LoadFailed { character, why }
+    }
+}

@@ -1,0 +1,76 @@
+/// Characters in a SQL database, SQLite or PostgreSQL, whichever `sql.Db` is provided:
+/// `provide { sql.sqlite.Open("world.db", .{}), store.Sql } { store.create_tables()?; .. }`.
+namespace store
+
+@derive(sql.Row)
+priv struct Record { version: i64, data: Vec<u8> }
+
+/// Call it once at startup, before the first load. It changes nothing in a database that's up to date.
+pub fn create_tables() needs { sql.Db } fails { sql.Error } {
+    let bytes = if sql.Db.dialect() == .Postgres { "BYTEA" } else { "BLOB" }
+    // Without this, SQLite can lose the last commits in a power cut, after we said they were safe.
+    if sql.Db.dialect() == .Sqlite { sql.exec_script("PRAGMA synchronous = FULL")? }
+    let _ = sql.migrate([sql.Migration {
+        version: 1,
+        name: "create_characters",
+        up: "CREATE TABLE characters(id BIGINT PRIMARY KEY, version BIGINT NOT NULL, data $bytes NOT NULL)",
+    }])?
+}
+
+pub layer Sql: Store needs { sql.Db } {
+    fn load(character: u64) -> Option<Saved> fails { Unavailable } {
+        try { sql_load(character)? } catch { e => fail Unavailable { why: "$e" } }
+    }
+    fn save(batch: [Save]) fails { Stale, Unavailable } {
+        try { sql_save_or_repeat(batch)? } catch {
+            Stale { character } => fail Stale { character }
+            e => fail Unavailable { why: "$e" }
+        }
+    }
+}
+
+// Ids and versions go through `to_i64`, which keeps all 64 bits: SQL has no unsigned numbers.
+priv fn sql_load(character: u64) -> Option<Saved> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT version, data FROM characters WHERE id = ${character.to_i64()}".query_opt<Record>()?
+    match move found {
+        .Some(Record { version, data }) => .Some(Saved { version: version.to_u64(), data })
+        .None => .None
+    }
+}
+
+priv fn sql_save_or_repeat(batch: [Save]) needs { sql.Db } fails { sql.Error, Stale } {
+    let stale: Option<u64> = try { sql_save(batch)?; .None } catch {
+        Stale { character } => .Some(character)
+        _ => ?
+    }
+    let .Some(character) = stale else { return }
+    for i in last_of_each(batch) {
+        if !is_stored(batch[i], sql_load(batch[i].character)?) { fail Stale { character } }
+    }
+}
+
+priv fn sql_save(batch: [Save]) needs { sql.Db } fails { sql.Error, Stale } {
+    // Always in the same order, so two servers saving the same characters can't deadlock.
+    let order: Vec<u64> = []
+    for i in 0..batch.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        if batch[a].character != batch[b].character { batch[a].character.cmp(batch[b].character) } else { a.cmp(b) }
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for i in order {
+            let s = batch[i]
+            if s.version == 0 || tx.exec(write_of(s))? != 1 { fail Stale { character: s.character } }
+        }
+    })?
+}
+
+/// Changes one row if the stored version is the one before, and none otherwise.
+priv fn write_of(s: Save) -> sql.Query {
+    let id = s.character.to_i64()
+    let version = s.version.to_i64()
+    if s.version == 1 {
+        sql"INSERT INTO characters(id, version, data) VALUES($id, $version, ${s.data}) ON CONFLICT (id) DO NOTHING"
+    } else {
+        sql"UPDATE characters SET version = $version, data = ${s.data} WHERE id = $id AND version = ${(s.version - 1).to_i64()}"
+    }
+}
