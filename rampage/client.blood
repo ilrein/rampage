@@ -12,6 +12,7 @@ pub struct Client {
     tick: u32,
     acked: u32,
     seen: Vec<Seen>,
+    priv history: Vec<View>,
     snapshots: u64,
     priv server: std.sys.SocketAddr,
     priv token: u64,
@@ -26,7 +27,10 @@ priv const RETRY_NS: u64 = 250_000_000
 priv const LOST_NS: u64 = 3_000_000_000
 
 pub fn Client.new(server: std.sys.SocketAddr) -> Client {
+    let history: Vec<View> = []
+    for _ in 0..CLIENT_HISTORY { history.push(View {}) }
     Client {
+        history: move history,
         phase: .Greeting, entity: 0, tick: 0, acked: 0, seen: [], snapshots: 0, server,
         token: 0, seq: 0, heard_ns: 0, asked_ns: 0,
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
@@ -53,7 +57,7 @@ pub fn Client.update(mut c: Client, fd: std.os.Fd, now_ns: u64, input: Input) ne
     match c.phase {
         .Playing => {
             c.seq = c.seq.wrapping_add(1)
-            FromClient.encode(.Move { token: c.token, input: Input { seq: c.seq, ..input } }, mut c.tx)
+            FromClient.encode(.Move { token: c.token, ack: c.tick, input: Input { seq: c.seq, ..input } }, mut c.tx)
         }
         _ => {
             if c.asked_ns != 0 && now_ns < c.asked_ns + RETRY_NS { return }
@@ -86,14 +90,25 @@ priv fn Client.handle(mut c: Client, now_ns: u64) {
             c.entity = entity
             c.phase = .Playing
             c.tick = 0
+            for v in mut c.history { v.tick = 0 }
             c.heard_ns = now_ns
         }
-        .Some(.Snapshot { tick, last_seq, seen }) if c.phase == .Playing => {
+        .Some(.Snapshot { tick, base, last_seq }) if c.phase == .Playing => {
             // Packets can arrive out of order; the newest wins.
             if c.tick != 0 && !newer(tick, c.tick) { return }
+            let from = base.to_u64() % CLIENT_HISTORY
+            let next: Option<View> = if base == 0 {
+                apply_snapshot(c.rx, [])
+            } else if c.history[from].tick == base {
+                apply_snapshot(c.rx, c.history[from].seen)
+            } else {
+                .None
+            }
+            let .Some(view) = move next else { return }
             c.tick = tick
             c.acked = last_seq
-            c.seen = seen.clone()
+            c.seen = view.seen.clone()
+            c.history[tick.to_u64() % CLIENT_HISTORY] = move view
             c.snapshots += 1
             c.heard_ns = now_ns
         }

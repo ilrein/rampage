@@ -30,7 +30,10 @@ pub struct World {
     priv homes: Vec<u64>,
 }
 
-pub fn World.new(size: i32, cell: i32) -> World requires size > 0 && cell > 0 {
+/// A world `size` on a side. Pick `want_cell` near half the usual search radius; it is raised if the grid
+/// would need more than 256 cells on a side.
+pub fn World.new(size: i32, want_cell: i32) -> World requires size > 0 && want_cell > 0 {
+    let cell = std.num.max(want_cell, size / 256 + 1)
     let side = (size / cell).to_u64() + 1
     World {
         entities: [], size, tick: 0, slots: Map.new(), next_id: 1, cell, side,
