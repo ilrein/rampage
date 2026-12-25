@@ -71,6 +71,7 @@ pub const MSG_WELCOME: u8 = 18
 pub const MSG_SNAPSHOT: u8 = 19
 pub const MSG_BYE: u8 = 20
 pub const MSG_MOVED: u8 = 21
+pub const MOVED_HEAD: u64 = 19
 
 /// What a player holds down. Sent every client tick, so a lost packet is repaired by the next.
 @derive(Copy, Eq, Show)
@@ -116,7 +117,8 @@ pub enum FromServer {
     Snapshot { tick: u32, base: u32, last_seq: u32 },
     Mail,
     Bye { why: Goodbye },
-    /// The character is stored and ready at the server at `to`: log in there with a new ticket.
+    /// The character is stored and ready at the server at `to`. The `Grant` for it follows, from
+    /// `MOVED_HEAD` on.
     Moved { to: std.sys.SocketAddr },
 }
 
@@ -165,10 +167,13 @@ pub fn encode_bye(why: Goodbye, mut out: std.bytes.Bytes) {
     out.push_byte(why.code())
 }
 
-pub fn encode_moved(to: std.sys.SocketAddr, mut out: std.bytes.Bytes) {
+pub fn encode_moved(to: std.sys.SocketAddr, grant: Grant, mut out: std.bytes.Bytes) {
+    let pass = std.bytes.Bytes.with_capacity(GRANT_BYTES)
+    grant.encode(mut pass)
     out.clear()
     out.push_byte(MSG_MOVED)
     push_addr(to, mut out)
+    out.push_bytes(pass)
 }
 
 // The standard way to write an IPv4 address as an IPv6 one, ::ffff:a.b.c.d.
@@ -209,7 +214,7 @@ pub fn FromServer.decode(d: [u8]) -> Option<FromServer> {
         })
     }
     if d[0] == MSG_MAIL { return .Some(.Mail) }
-    if d[0] == MSG_MOVED && n == 19 { return .Some(.Moved { to: load_addr(d, 1) }) }
+    if d[0] == MSG_MOVED && n == MOVED_HEAD + GRANT_BYTES { return .Some(.Moved { to: load_addr(d, 1) }) }
     if d[0] == MSG_BYE && n == 2 {
         for why in [Goodbye.Left, .LoggedInElsewhere, .TryAgainLater, .Full] {
             if why.code() == d[1] { return .Some(.Bye { why }) }

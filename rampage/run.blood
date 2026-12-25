@@ -52,7 +52,7 @@ pub fn Loop.close(move l: Loop) needs { std.sys.Poll } fails { std.sys.IoError }
 
 /// Serves the players until the next tick is due, then runs that tick.
 pub fn Loop.turn<G: Game>(mut l: Loop, mut s: Server<G>, fd: std.os.Fd, saver: store.Saver)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     let began = std.sys.Clock.now()
     let waited: u64 = 0

@@ -11,7 +11,7 @@ impl rampage.Game for Meadow {
     fn admit(mut _g: Self, character: u64, _saved: Option<Vec<u8>>) -> rampage.Door {
         match character {
             200 => .Claim { bytes: [7, 0, 0, 0] }
-            300 => .Elsewhere { addr: FAR_AWAY }
+            300 => .Elsewhere { place: rampage.Place { addr: FAR_AWAY, number: 2 } }
             400 => .Closed
             _ => .Enter
         }

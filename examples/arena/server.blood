@@ -11,30 +11,28 @@ pub fn number(at: u64, fallback: u64) -> u64 needs { std.sys.Env } {
 }
 
 /// The key that login tickets are sealed with, from RAMPAGE_KEY: 64 hex digits, shared with whoever
-/// hands out logins. Without it we fall back to a key everyone knows, which is fine on your own machine.
-pub fn shared_key() -> [u8; 32] needs { std.sys.Env, std.sys.Stdio } {
+/// hands out logins. Without it we use a key everyone knows, which is fine on your own machine. A key with
+/// a typo is an error, or the server would be open to anyone without its owner knowing.
+pub fn shared_key() -> [u8; 32] needs { std.sys.Env, std.sys.Stdio } fails { BadKey } {
     let key: [u8; 32] = [7; 32]
     let .Some(hex) = std.sys.Env.var("RAMPAGE_KEY") else {
         std.sys.Stdio.eprintln("arena: RAMPAGE_KEY isn't set, so anyone can log in as anyone. Use this for testing only.")
         return key
     }
-    let digits = std.bytes.of_str(hex)
-    let valid = digits.len() == 64 && digits.all { d => std.enc.HEX_VALUES[d.to_u64()] < 16 }
-    if !valid {
-        std.sys.Stdio.eprintln("arena: RAMPAGE_KEY must be 64 hex digits; using the test key")
-        return key
-    }
-    for i in 0..32u64 {
-        key[i] = std.enc.HEX_VALUES[digits[i * 2].to_u64()] * 16 + std.enc.HEX_VALUES[digits[i * 2 + 1].to_u64()]
-    }
+    if hex.len() != 64 { fail BadKey {} }
+    try { let _ = std.enc.hex_decode(hex, mut key)? } catch { std.Malformed { .. } => fail BadKey {} }
     key
 }
+
+@derive(Show)
+@derive(Copy)
+pub struct BadKey {}
 
 priv fn serve()
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, store.Store,
     }
-    fails { std.sys.IoError, std.os.Errno } {
+    fails { std.sys.IoError, std.os.Errno, BadKey } {
     let port = number(0, 7777).to_u16()
     let metres = std.num.clamp(number(2, 1000), 10, 100_000).to_i32()
     let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))?
@@ -43,7 +41,7 @@ priv fn serve()
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move signals) ?? () }
     let server = rampage.Server.new(
-        arena.Arena.new(std.sys.Clock.now()), shared_key(), arena.SERVER, rampage.Config { world_size: metres * 1000 },
+        arena.Arena.new(std.sys.Clock.now()), shared_key()?, arena.SERVER, rampage.Config { world_size: metres * 1000 },
     )?
     server.game.populate(mut server.world, number(1, 1000))
     std.sys.Stdio.eprintln("arena: listening on UDP port $port. Ctrl-C saves everyone and stops.")
@@ -84,6 +82,7 @@ priv fn run() -> u8
     } {
     try { serve()?; 0 } catch {
         std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("arena: $path: $kind"); 1 }
+        BadKey {} => { std.sys.Stdio.eprintln("arena: RAMPAGE_KEY must be 64 hex digits, from `openssl rand -hex 32`"); 1 }
         std.os.Errno { .. } => { std.sys.Stdio.eprintln("arena: no random bytes from the system"); 1 }
     }
 }

@@ -33,7 +33,7 @@ priv fn play(
     mut server: rampage.Server<Meadow>, mut db: Shelf, fd: std.os.Fd,
     mut clients: [rampage.Client], socks: [std.os.Fd],
     input: rampage.Input, ticks: u64,
-) needs { std.sys.Net, std.sim.ClockCtrl, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Random, std.sim.ClockCtrl, std.tasks.Tasks } {
     for _ in 0..ticks {
         std.sim.ClockCtrl.advance(TICK_NS)
         for i in 0..clients.len() { clients[i].update(socks[i], std.sim.ClockCtrl.peek_ns(), input) }
@@ -219,7 +219,7 @@ test "the door decides who enters, and leavers are told where to go, through pac
         assert clients[2].phase == .Over && clients[2].why == .Moved && clients[2].moved_to == .Some(FAR_AWAY)
         assert db.rows.lookup(300) is .None && db.rows.lookup(400) is .None
 
-        let there = std.sys.SocketAddr.localhost(9)
+        let there = rampage.Place { addr: std.sys.SocketAddr.localhost(9), number: 2 }
         assert server.redirect(clients[0].entity, there, [1, 2, 3, 4])
         assert !server.redirect(clients[0].entity, there, [5])
         // Nothing is said while the character isn't stored yet.
@@ -227,7 +227,7 @@ test "the door decides who enters, and leavers are told where to go, through pac
         clients[0].update(socks[0], std.sim.ClockCtrl.peek_ns(), rampage.Input {})
         assert clients[0].phase == .Playing && server.players() == 1
         play(mut server, mut db, fd, mut clients, socks, rampage.Input {}, 20)
-        assert clients[0].phase == .Over && clients[0].moved_to == .Some(there)
+        assert clients[0].phase == .Over && clients[0].moved_to == .Some(there.addr) && clients[0].follow(1) is .Some(_)
         let .Some((_, last)) = db.rows.lookup(100) else { return assert false }
         assert last == [1u8, 2, 3, 4]
     }
