@@ -3,7 +3,7 @@
 An experimental server framework for massively multiplayer online role-playing games, written in
 [Blood](https://github.com/anomalyco/blood).
 
-![Two players talk to each other among wolves, each in their own browser](docs/arena.png)
+![Wolves drop gold, and two players trade it, in the browser](docs/arena.png)
 
 You write the rules of the game. Rampage runs the world at a fixed tick, logs players in, encrypts
 their traffic, sends each of them only what is near them, delivers chat, and saves their characters.
