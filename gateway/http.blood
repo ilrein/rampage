@@ -14,8 +14,11 @@ pub struct Request {
     path: str,
     /// The browser's key, when it asked for a WebSocket properly.
     socket_key: Option<Vec<u8>>,
-    /// The 32 hex digits after `?guest=`: a secret the browser made up, which stands for its player.
-    guest: Option<Vec<u8>>,
+    /// How many bytes follow the head. `None` when it doesn't say, or says it in a way we don't take.
+    body: Option<u64>,
+    /// The last address in `X-Forwarded-For`, which the nearest proxy added. Anyone can send one, so only
+    /// believe it from a proxy of our own.
+    forwarded: Option<str>,
 }
 
 pub fn mime_of(name: str) -> str {
@@ -57,11 +60,9 @@ pub fn parse_request(head: [u8]) -> Option<Request> {
     let method = std.text.from_utf8_lossy(line[..a])
     let path = std.text.from_utf8_lossy(line[a + 1..query])
 
-    let guest: Option<Vec<u8>> = .None
-    let tail = line[std.num.min(query + 1, z)..z]
-    if tail.len() == 38 && std.bytes.eq(tail[..6], b"guest=") && is_hex(tail[6..]) {
-        guest = .Some(tail[6..].to_vec())
-    }
+    let body: Option<u64> = .None
+    let lengths: u64 = 0
+    let forwarded: Option<str> = .None
     let upgrade = false
     let connection = false
     let version = false
@@ -82,10 +83,51 @@ pub fn parse_request(head: [u8]) -> Option<Request> {
         } else if std.bytes.eq_ignore_ascii_case(h, 0, colon, "sec-websocket-key") {
             // Sixteen random bytes in base64.
             if value.len() == 24 { key = .Some(value.to_vec()) }
+        } else if std.bytes.eq_ignore_ascii_case(h, 0, colon, "content-length") {
+            lengths += 1
+            body = small_number(value)
+        } else if std.bytes.eq_ignore_ascii_case(h, 0, colon, "x-forwarded-for") {
+            forwarded = last_address(value)
         }
     }
     if !(upgrade && connection && version) { key = .None }
-    .Some(Request { method, path, socket_key: move key, guest: move guest })
+    if lengths != 1 { body = .None }
+    .Some(Request { method, path, socket_key: move key, body, forwarded: move forwarded })
+}
+
+/// Up to six digits and nothing else.
+priv fn small_number(d: [u8]) -> Option<u64> {
+    if d.len() == 0 || d.len() > 6 { return .None }
+    let n: u64 = 0
+    for c in d {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// What follows the last comma, if it could be an address. We copy it into a request of our own, so
+/// nothing else may get through.
+priv fn last_address(d: [u8]) -> Option<str> {
+    let from: u64 = 0
+    for i in 0..d.len() { if d[i] == ',' { from = i + 1 } }
+    let a = std.bytes.trim_ascii(d[from..])
+    if a.len() == 0 || a.len() > 45 { return .None }
+    for c in a { if c != ':' && c != '.' && std.enc.HEX_VALUES[c.to_u64()] >= 16 { return .None } }
+    .Some(std.text.from_utf8_lossy(a))
+}
+
+/// Refuses in the form that the accounts service uses.
+pub fn push_refusal(mut out: std.bytes.Bytes, status: str, code: str, message: str) {
+    push_response(mut out, status, "application/json", "{\"code\":\"$code\",\"message\":\"$message\"}")
+}
+
+/// The request we make to the accounts service for a browser. `from` is its address, if we know it.
+pub fn push_accounts_request(mut out: std.bytes.Bytes, path: str, from: Option<str>, body: [u8]) {
+    out.push_str("POST $path HTTP/1.1\r\nHost: accounts\r\nContent-Type: application/json\r\n")
+    if from is .Some(a) { out.push_str("X-Forwarded-For: $a\r\n") }
+    out.push_str("Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
 }
 
 pub fn push_response(mut out: std.bytes.Bytes, status: str, mime: str, body: [u8]) {

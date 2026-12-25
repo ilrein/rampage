@@ -2,6 +2,9 @@
 /// http://localhost:PORT to play on the game server at SERVER, such as `127.0.0.1:7777`. Both need the
 /// same RAMPAGE_KEY, 64 hex digits.
 ///
+/// RAMPAGE_ACCOUNTS, such as `127.0.0.1:8081`, says where `accounts.main` listens; without it only guests
+/// can play. Set RAMPAGE_BEHIND_PROXY=1 if a proxy of yours stands in front and adds X-Forwarded-For.
+///
 /// The browser's side of the connection is only as private as its URL: put HTTPS in front of the
 /// gateway before anyone plays over a network you don't trust.
 namespace gateway
@@ -41,7 +44,13 @@ priv fn serve() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
     let port = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 8080 } else { 8080 }
     let server = if args.len() > 1 { std.sys.SocketAddr.parse(args[1])? } else { std.sys.SocketAddr.localhost(7777) }
     let assets = load_assets(if args.len() > 2 { args[2] } else { "web" })?
-    let g = Gateway.open(std.sys.SocketAddr.unspecified(port.to_u16()), move Config { server, key: shared_key()? }, move assets)?
+    let accounts: Option<std.sys.SocketAddr> = match std.sys.Env.var("RAMPAGE_ACCOUNTS") {
+        .Some(a) => .Some(std.sys.SocketAddr.parse(a)?)
+        .None => .None
+    }
+    let behind_proxy = std.sys.Env.var("RAMPAGE_BEHIND_PROXY") == .Some("1")
+    let config = Config { server, key: shared_key()?, accounts, behind_proxy }
+    let g = Gateway.open(std.sys.SocketAddr.unspecified(port.to_u16()), move config, move assets)?
     defer g.close()
     std.sys.Stdio.eprintln("gateway: open http://localhost:${g.port()?} to play on ${server.text()}")
     let before = g.stats
@@ -63,7 +72,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try { serve()?; 0 } catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("gateway: $path: $kind"); 1 }
-            std.Malformed { .. } => { std.sys.Stdio.eprintln("gateway: SERVER must look like 127.0.0.1:7777, and RAMPAGE_KEY must be 64 hex digits"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("gateway: SERVER and RAMPAGE_ACCOUNTS must look like 127.0.0.1:7777, and RAMPAGE_KEY must be 64 hex digits"); 1 }
         }
     }
 }
