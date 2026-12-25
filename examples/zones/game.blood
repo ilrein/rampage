@@ -1,0 +1,105 @@
+/// The rules: people walk, and each remembers how often they crossed the border.
+namespace zones
+
+/// Side of each zone, in millimetres.
+pub const SIDE: i32 = 60_000
+/// Where new characters start.
+pub const FIRST_ZONE: u32 = 1
+/// Millimetres per tick at full stick: 5 m/s at 20 ticks a second.
+priv const SPEED: i32 = 250
+priv const PERSON: u16 = 1
+/// A zone that says nothing for this long counts as down.
+pub const SILENCE_NS: u64 = 3_000_000_000
+
+/// Everyone who knows this key can log in as anyone and pose as a zone. For your own machine only.
+pub const TEST_KEY: [u8; 32] = [7; 32]
+pub const TEST_CLUSTER_KEY: [u8; 16] = [8; 16]
+
+/// The last metre of each zone leads into the other one, a little way in, so nobody bounces back.
+pub fn border() -> cluster.Atlas fails { cluster.BadGate } {
+    cluster.Atlas.new([
+        cluster.Gate { from: 1, min_x: SIDE - 1000, min_y: 0, max_x: SIDE, max_y: SIDE, to: 2, to_x: 3000, to_y: SIDE / 2 },
+        cluster.Gate { from: 2, min_x: 0, min_y: 0, max_x: 1000, max_y: SIDE, to: 1, to_x: SIDE - 3000, to_y: SIDE / 2 },
+    ])?
+}
+
+pub struct Land {
+    zone: cluster.Zone,
+    atlas: cluster.Atlas,
+    /// Which zones are up. The main loop feeds it.
+    directory: cluster.Directory,
+    now_ns: u64,
+}
+
+pub fn Land.new(zone: cluster.Zone) -> Land fails { cluster.BadGate } {
+    Land { zone, atlas: border()?, directory: cluster.Directory.new(TEST_CLUSTER_KEY, SILENCE_NS), now_ns: 0 }
+}
+
+/// What gets stored about `e`. The entity's `hp` holds its crossings, so clients see them too.
+priv fn person(e: rampage.Entity) -> cluster.Character {
+    let data: Vec<u8> = []
+    data.push_u16_le(e.hp)
+    cluster.Character { id: e.character, x: e.x, y: e.y, data: move data }
+}
+
+/// Points a player at `zone`, or asks them to try later while it is down.
+priv fn Land.send_to(g: Land, zone: u32) -> rampage.Door {
+    match g.directory.find(zone, g.now_ns) { .Some(there) => .Elsewhere { place: rampage.Place { addr: there.addr, number: zone } }, .None => .Closed }
+}
+
+impl rampage.Game for Land {
+    fn admit(mut g: Self, character: u64, saved: Option<Vec<u8>>) -> rampage.Door {
+        match g.zone.admit(character, saved) {
+            .Here { claim, .. } => .Claim { bytes: claim }
+            .Elsewhere { zone } => g.send_to(zone)
+            .Unreadable => .Closed
+            .New => {
+                if g.zone.id != FIRST_ZONE { return g.send_to(FIRST_ZONE) }
+                .Claim { bytes: g.zone.keep(person(rampage.Entity { character, x: SIDE / 2, y: SIDE / 2 })) }
+            }
+        }
+    }
+
+    fn join(mut _g: Self, _w: rampage.World, _character: u64, saved: Option<Vec<u8>>) -> rampage.Entity {
+        // `admit` made us claim the character, so there is always a record, and it is ours.
+        let nowhere = rampage.Entity { kind: PERSON, x: SIDE / 2, y: SIDE / 2 }
+        let .Some(data) = saved else { return nowhere }
+        let .Some(r) = cluster.Record.decode(data) else { return nowhere }
+        rampage.Entity { x: r.x, y: r.y, hp: if r.data.len() == 2 { std.bytes.load_u16_le(r.data, 0) } else { 0 }, ..nowhere }
+    }
+
+    fn save(g: Self, e: rampage.Entity) -> Vec<u8> { g.zone.keep(person(e)) }
+
+    fn message(mut _g: Self, mut _w: rampage.World, _from: u32, _lane: u64, _bytes: [u8]) {}
+
+    fn tick(mut _g: Self, mut w: rampage.World) {
+        for e in mut w.entities {
+            e.x += e.input.dx.to_i32() * SPEED / 127
+            e.y += e.input.dy.to_i32() * SPEED / 127
+        }
+    }
+}
+
+/// Hands everyone who stands in a gate to the zone behind it. Call it after each tick.
+pub fn hand_over(mut s: rampage.Server<Land>) {
+    let leaving: Vec<(u32, rampage.Place, Vec<u8>)> = []
+    for e in s.world.entities {
+        if e.character == 0 { continue }
+        let c = person(rampage.Entity { hp: e.hp.saturating_add(1), ..e })
+        if s.game.zone.cross(s.game.atlas, s.game.directory, c, s.game.now_ns) is .Go { zone, last } {
+            if s.game.directory.find(zone, s.game.now_ns) is .Some(there) { leaving.push((e.id, rampage.Place { addr: there.addr, number: zone }, last.clone())) }
+        }
+    }
+    for (id, to, last) in move leaving { let _ = s.redirect(id, to, move last) }
+}
+
+/// A client for `character` that logs in at `zone`. A real game asks its login service for the grant.
+/// Crossing the border needs no new one: the old server hands it out, for `Client.follow`.
+pub fn visit(addr: std.sys.SocketAddr, zone: u32, character: u64) -> rampage.Client
+    needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)?
+    let random: [u8; 64] = [0; 64]
+    for i in 0..64u64 { random[i] = fresh[i] }
+    let grant = rampage.Grant.issue(TEST_KEY, random, character, zone, rampage.unix_now() + 60)
+    rampage.Client.new(addr, move grant, std.bytes.load_u64_le(fresh, 64))
+}
