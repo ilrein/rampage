@@ -29,17 +29,17 @@ priv fn walk(character: u64, crossings: u64) -> bool
             }
         }
         if c.phase == .Over {
-            let next = zone
-            if c.moved_to is .Some(addr) {
-                next = if addr == zones.server.address(1) { 1 } else { 2 }
+            let salt = std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
+            if c.follow(salt) is .Some(next) {
                 if greeted { done += 1 }
+                zone = if c.moved_to == .Some(zones.server.address(1)) { 1 } else { 2 }
+                c = move next
             } else {
                 std.sys.Stdio.eprintln("walker $character: zone $zone said ${c.why}; trying again")
                 std.sys.Clock.sleep(std.time.millis(500))
+                c = zones.visit(zones.server.address(zone), zone, character)?
             }
-            zone = next
             greeted = false
-            c = zones.visit(zones.server.address(zone), zone, character)?
         }
         std.sys.Clock.sleep(std.time.millis(TICK_MS))
     }

@@ -108,17 +108,24 @@ priv fn row_of(version: u64, data: [u8]) -> Row {
     Row { version, zone: r.zone, holder: r.holder, value: r.data[0] }
 }
 
+/// The ticket of the save under way. One character has at most one.
+priv const TICKET: u64 = 1
+
 priv fn open_books(d: Desk) -> Books {
     let b = Books.new()
+    b.last_ticket = TICKET
     if d.page is .Some(p) {
         b.pages.insert(1, Book {
             page: if p.page == 0 { .Loading } else if p.page == 1 { .Online } else { .Leaving },
             version: p.version,
-            saving: p.saving.map { move r => bytes_of(r) },
+            saving: if p.saving is .Some(_) { TICKET } else { 0 },
             next: p.next.map { move r => bytes_of(r) },
             wanted: p.wanted,
-            retry_ns: if p.retry { 1 } else { 0 },
         })
+        if p.saving is .Some(r) {
+            let record = Record { character: 1, version: r.version, data: bytes_of(r) }
+            b.batches.insert(TICKET, Batch { records: [move record], trades: [], retry_ns: if p.retry { 1 } else { 0 } })
+        }
     }
     b
 }
@@ -126,21 +133,25 @@ priv fn open_books(d: Desk) -> Books {
 /// Writes the books back into the desk. A character has at most one request under way.
 priv fn close_books(mut d: Desk, b: Books) {
     d.page = .None
+    assert b.batches.len() <= 1
     if b.pages.get_view(1) is .Some(p) {
-        d.page = .Some(PageCopy {
+        let copy = PageCopy {
             page: match p.page { .Loading => 0, .Online => 1, .Leaving => 2 },
-            version: p.version,
-            saving: if p.saving is .Some(data) { .Some(row_of(0, data)) } else { .None },
+            version: p.version, saving: .None,
             next: if p.next is .Some(data) { .Some(row_of(0, data)) } else { .None },
-            wanted: p.wanted,
-            retry: p.retry_ns != 0,
-        })
+            wanted: p.wanted, retry: false,
+        }
+        if b.batches.get_view(p.saving) is .Some(s) {
+            copy.saving = .Some(row_of(s.records[0].version, s.records[0].data))
+            copy.retry = s.retry_ns != 0
+        }
+        d.page = .Some(move copy)
     }
     assert b.work.len() <= 1 && (b.work.is_empty() || d.post == Post.Nothing)
     for w in b.work {
         match w {
             .Load { .. } => d.post = .Load
-            .Save { version, data, .. } => d.post = .Save { row: row_of(version, data) }
+            .Save { records, .. } => d.post = .Save { row: row_of(records[0].version, records[0].data) }
         }
     }
 }
@@ -198,7 +209,7 @@ priv fn act(mut t: Town, a: Act, m: Handoff) {
                         if !m.unclaimed { b.save(1, claim.clone()) }
                     } else {
                         // Not ours, or nobody is waiting any more. Nothing was claimed, so let go.
-                        b.lost(1)
+                        b.put_back(1)
                         d.seat = .Off
                     }
                 }
@@ -207,15 +218,16 @@ priv fn act(mut t: Town, a: Act, m: Handoff) {
                     d.seat = .Off
                 }
                 .Saved { row } => {
-                    b.saved(1)
+                    let _ = b.saved(TICKET)
                     t.promised = std.num.max(t.promised, row.value)
                     if d.seat == Seat.Claiming { d.seat = .Playing }
                     if d.seat == Seat.Going && !b.pages.contains(1) { d.seat = .Off }
                 }
-                .SaveFailed => b.save_failed(1, 0)
+                .SaveFailed => b.save_failed(TICKET, 0)
                 .Refused => {
-                    b.lost(1)
-                    d.seat = .Off
+                    let _ = b.stale(TICKET)
+                    // Someone who logged in again meanwhile still waits, and the books are loading.
+                    if d.seat != Seat.Waiting { d.seat = .Off }
                 }
                 _ => {}
             }
@@ -234,7 +246,13 @@ priv fn settle_versions(mut t: Town) {
     t.late.retain { l => l.version == at + 1 }
     for l in mut t.late { l.version = NOW + 1 }
     for d in mut t.desks {
-        if d.page is .Some(p) { d.page = .Some(PageCopy { version: shifted(p.version, at), ..p }) }
+        if d.page is .Some(p) { 
+            d.page = .Some(PageCopy {
+                version: shifted(p.version, at),
+                saving: p.saving.map { move r => Row { version: shifted(r.version, at), ..r } },
+                ..p
+            })
+        }
         d.post = match d.post {
             .Save { row } => .Save { row: Row { version: shifted(row.version, at), ..row } }
             .Loaded { row } => .Loaded { row: Row { version: shifted(row.version, at), ..row } }

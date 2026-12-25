@@ -1,0 +1,44 @@
+/// `RAMPAGE_KEY=<64 hex digits> blood run --release accounts.main -- [PORT] [DATABASE] [SERVER]`
+///
+/// Listens on this machine only, without encryption. Put a web server that does HTTPS in front of it;
+/// passwords must never cross a network without that.
+namespace accounts
+
+priv fn service_key() -> Option<[u8; 32]> needs { std.sys.Env } {
+    let hex = std.sys.Env.var("RAMPAGE_KEY") ?? return .None
+    if hex.len() != 64 { return .None }
+    let key: [u8; 32] = [0; 32]
+    try { let _ = std.enc.hex_decode(hex, mut key)?; .Some(key) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 8081 }
+        let database = if args.len() > 1 { args[1].clone() } else { "accounts.db" }
+        let server = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 1 }
+        if port == 0 || port > 65535 || server == 0 || server > std.u32.MAX.to_u64() {
+            std.sys.Stdio.eprintln("accounts: usage: accounts.main [PORT] [DATABASE] [SERVER]")
+            return 2
+        }
+        let .Some(key) = service_key() else {
+            std.sys.Stdio.eprintln("accounts: set RAMPAGE_KEY to 64 hex digits, from `openssl rand -hex 32`. Give the game server the same key.")
+            return 2
+        }
+        let desk = try { Desk.open(Config { service_key: key, server: server.to_u32() })? } catch {
+            e => { std.sys.Stdio.eprintln("accounts: $e"); return 1 }
+        }
+        defer Desk.close(move desk)
+        provide { sql.sqlite.Open(database, .{}), Sql, Web(desk) } {
+            create_tables()?
+            let listener = http.listen(port.to_u16())?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            std.sys.Stdio.eprintln("accounts: http://127.0.0.1:$port, for tickets to server $server")
+            let options = http.ServeOptions { config: http.Config { max_body: MAX_BODY, idle_ms: 10_000 } }
+            http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+        }
+        0
+    }
+}

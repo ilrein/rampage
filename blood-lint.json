@@ -1,1 +1,1 @@
-{ "affine": ["rampage.Grant", "rampage.Opener", "rampage.Sealer", "rampage.SessionKeys", "rampage.Ticket"] }
+{ "affine": ["rampage.Grant", "rampage.Opener", "rampage.Sealer", "rampage.SessionKeys", "rampage.Ticket", "rampage.Trail"] }

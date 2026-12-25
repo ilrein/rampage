@@ -14,6 +14,8 @@ pub struct Request {
     path: str,
     /// The browser's key, when it asked for a WebSocket properly.
     socket_key: Option<Vec<u8>>,
+    /// The 32 hex digits after `?guest=`: a secret the browser made up, which stands for its player.
+    guest: Option<Vec<u8>>,
 }
 
 pub fn mime_of(name: str) -> str {
@@ -37,6 +39,11 @@ priv fn lists(value: [u8], word: str) -> bool {
     false
 }
 
+pub fn is_hex(d: [u8]) -> bool {
+    for c in d { if std.enc.HEX_VALUES[c.to_u64()] >= 16 { return false } }
+    true
+}
+
 /// Reads a request's head, blank line included. `None` when it isn't HTTP/1.1.
 pub fn parse_request(head: [u8]) -> Option<Request> {
     if head.len() == 0 { return .None }
@@ -50,6 +57,11 @@ pub fn parse_request(head: [u8]) -> Option<Request> {
     let method = std.text.from_utf8_lossy(line[..a])
     let path = std.text.from_utf8_lossy(line[a + 1..query])
 
+    let guest: Option<Vec<u8>> = .None
+    let tail = line[std.num.min(query + 1, z)..z]
+    if tail.len() == 38 && std.bytes.eq(tail[..6], b"guest=") && is_hex(tail[6..]) {
+        guest = .Some(tail[6..].to_vec())
+    }
     let upgrade = false
     let connection = false
     let version = false
@@ -73,7 +85,7 @@ pub fn parse_request(head: [u8]) -> Option<Request> {
         }
     }
     if !(upgrade && connection && version) { key = .None }
-    .Some(Request { method, path, socket_key: move key })
+    .Some(Request { method, path, socket_key: move key, guest: move guest })
 }
 
 pub fn push_response(mut out: std.bytes.Bytes, status: str, mime: str, body: [u8]) {

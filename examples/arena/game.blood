@@ -8,6 +8,8 @@ priv const FULL_HP: u16 = 100
 /// Millimetres per tick at full stick: 5 m/s at 20 ticks a second.
 priv const SPEED: i32 = 250
 priv const REACH: i32 = 2_000
+/// Whoever was in reach on the attacker's screen can't have run further than this since.
+priv const SEARCH: i32 = REACH + SPEED * 10
 priv const DAMAGE: u16 = 5
 
 pub struct Arena {
@@ -88,9 +90,10 @@ impl rampage.Game for Arena {
                     w.entities[i].input.dy = (g.roll(255).to_i32() - 127).to_i8()
                 }
             } else if e.input.buttons & ATTACK != 0 {
-                w.near(e.x, e.y, REACH, mut g.near)
+                w.near(e.x, e.y, SEARCH, mut g.near)
                 for n in g.near {
-                    if n.at != i { w.entities[n.at].hp -= std.num.min(w.entities[n.at].hp, DAMAGE) }
+                    // Judged by what the attacker saw, so a slow connection doesn't make them miss.
+                    if n.at != i && in_reach(e, w.where_was(n.at, e.sees)) { w.entities[n.at].hp -= std.num.min(w.entities[n.at].hp, DAMAGE) }
                 }
             }
         }
@@ -108,6 +111,13 @@ impl rampage.Game for Arena {
             w.entities[i].y += dy
         }
     }
+}
+
+priv fn in_reach(e: rampage.Entity, at: (i32, i32)) -> bool {
+    let (x, y) = at
+    let dx = e.x.to_i64() - x.to_i64()
+    let dy = e.y.to_i64() - y.to_i64()
+    dx * dx + dy * dy <= REACH.to_i64() * REACH.to_i64()
 }
 
 /// How far `input` moves someone in one tick. Diagonals are no faster than straight lines.

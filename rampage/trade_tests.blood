@@ -1,0 +1,132 @@
+/// Two players agreeing on a trade, and the ways to cheat at it.
+namespace rampage.tests
+
+priv fn open_trade(mut t: rampage.Trades) -> u64 fails { std.NotFound } {
+    assert t.ask(1, 2)
+    let .Some(r) = t.accept(2, 1) else { fail std.NotFound {} }
+    r
+}
+
+test "a trade is agreed once both confirm the same table" {
+    let t = rampage.Trades.new()
+    let _ = open_trade(mut t)?
+    let _ = t.offer(1, [7, 7])
+    let .Some(r) = t.offer(2, [9]) else { return assert false }
+    assert t.confirm(1, r) == .Waiting
+    assert t.confirm(1, r) == .Waiting
+    assert t.finish(1) is .None
+    assert t.confirm(2, r) == .Agreed
+    assert t.confirm(2, r) == .Outdated
+    // It is on its way to the database now.
+    assert t.offer(1, []) is .None && t.cancel(1) is .None && !t.ask(1, 3)
+    let .Some(done) = t.finish(2) else { return assert false }
+    assert done.a.character == 1 && done.a.offer == [7, 7]
+    assert done.b.character == 2 && done.b.offer == [9]
+    assert t.find(1) is .None && t.find(2) is .None
+}
+
+test "goods can't be swapped after the other side said yes" {
+    let t = rampage.Trades.new()
+    let _ = open_trade(mut t)?
+    let .Some(good) = t.offer(1, [100]) else { return assert false }
+    assert t.confirm(2, good) == .Waiting
+    let .Some(bad) = t.offer(1, [0]) else { return assert false }
+    // Neither the old yes nor one that was still on its way counts for the new table.
+    assert t.confirm(1, bad) == .Waiting
+    assert t.confirm(2, good) == .Outdated
+    // Nor does one from this trade count in the next.
+    assert t.cancel(1) == .Some(2)
+    let again = open_trade(mut t)?
+    assert t.confirm(2, bad) == .Outdated && again > bad
+}
+
+test "only the one who was asked can accept, and asking ties up nobody else" {
+    let t = rampage.Trades.new()
+    assert !t.ask(1, 1)
+    assert t.ask(1, 2) && t.ask(3, 2) && t.ask(4, 1)
+    assert t.accept(3, 1) is .None && t.accept(1, 1) is .None && t.accept(2, 9) is .None
+    assert t.accept(2, 3) is .Some(_)
+    // 2 is busy now.
+    assert t.accept(2, 1) is .None
+    // 1 leaves, and what they asked for goes with them.
+    assert t.cancel(1) is .None
+    assert t.cancel(3) == .Some(2)
+    assert t.accept(2, 1) is .None
+    assert t.offer(2, [1]) is .None
+}
+
+test "an offer that is too long is refused" {
+    let t = rampage.Trades.new()
+    let _ = open_trade(mut t)?
+    assert t.offer(1, Vec.filled<u8>(rampage.MAX_OFFER + 1, 0)) is .None
+    assert t.offer(1, Vec.filled<u8>(rampage.MAX_OFFER, 0)) is .Some(_)
+}
+
+/// A game whose players own `hp` coins. Any message gives ten of them to the other player.
+@derive(Copy)
+priv struct Market { heard: u64 }
+
+impl rampage.Game for Market {
+    fn join(mut _g: Self, _w: rampage.World, _character: u64, saved: Option<Vec<u8>>) -> rampage.Entity {
+        rampage.Entity { kind: 1, hp: if saved is .Some(d) { std.bytes.load_u16_le(d, 0) } else { 100 } }
+    }
+    fn message(mut _g: Self, mut w: rampage.World, from: u32, _lane: u64, _bytes: [u8]) {
+        let .Some(a) = w.find(from) else { return }
+        let .Some(b) = w.entities.find_index { e => e.id != from } else { return }
+        w.entities[a].hp -= 10
+        w.entities[b].hp += 10
+        w.traded(from, w.entities[b].id)
+    }
+    fn tick(mut _g: Self, mut _w: rampage.World) {}
+    fn save(_g: Self, e: rampage.Entity) -> Vec<u8> {
+        let d: Vec<u8> = []
+        d.push_u16_le(e.hp)
+        d
+    }
+    fn traded(mut g: Self, mut _w: rampage.World, _a: u64, _b: u64) { g.heard += 1 }
+}
+
+test "a player who trades and leaves at once is stored together with the other" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic,
+        std.sys.Random.Live,
+    } {
+        let fd = open_socket()?
+        defer std.sys.Net.close_quiet(move fd)
+        let socks = Vec.new_linear<std.os.Fd>()
+        defer socks.drain_with { move s => std.sys.Net.close_quiet(move s) }
+        for _ in 0..2 { socks.push_linear(open_socket()?) }
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let clients: Vec<rampage.Client> = [client(addr, 1)?, client(addr, 2)?]
+        let server = rampage.Server.new(Market { heard: 0 }, SERVICE_KEY, 1, rampage.Config {})?
+        for _ in 0..20 {
+            std.sim.ClockCtrl.advance(TICK_NS)
+            let now = std.sim.ClockCtrl.peek_ns()
+            for i in 0..2u64 { clients[i].update(socks[i], now, rampage.Input {}) }
+            server.receive(fd, now, NOW_S)
+            for w in std.mem.take(mut server.books.work) {
+                if w is .Load { character } { server.loaded(fd, character, 0, .None) }
+            }
+            server.tick(fd, now)
+        }
+        assert server.players() == 2 && server.books.work.len() == 0
+
+        assert clients[0].mail.queue(rampage.LANE_EVENTS, [1]) is .Yes
+        std.sim.ClockCtrl.advance(TICK_NS)
+        clients[0].update(socks[0], std.sim.ClockCtrl.peek_ns(), rampage.Input {})
+        leave_first(mut clients, socks)
+        std.sim.ClockCtrl.advance(TICK_NS)
+        server.receive(fd, std.sim.ClockCtrl.peek_ns(), NOW_S)
+        assert server.players() == 1 && server.game.heard == 0
+
+        let (ticket, who) = only_save(mut server.books)?
+        assert who == [1, 2]
+        server.saved(fd, ticket)
+        assert server.game.heard == 1
+        // What the one who left takes along follows on its own.
+        let (last, alone) = only_save(mut server.books)?
+        assert alone == [1]
+        server.saved(fd, last)
+        assert !server.books.is_online(1) && server.books.is_online(2)
+    }
+}

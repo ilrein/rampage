@@ -51,11 +51,15 @@ test "bad frames are refused before their payload arrives" {
 }
 
 test "a request is a WebSocket only when every header agrees" {
-    let good = "GET /ws?a=1 HTTP/1.1\r\nHost: x\r\nupgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let good = "GET /ws?guest=0123456789abcdef0123456789ABCDEF HTTP/1.1\r\nHost: x\r\nupgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     let .Some(r) = gateway.parse_request(good) else { return assert false }
-    assert r.method == "GET" && r.path == "/ws" && r.socket_key is .Some(_)
+    assert r.method == "GET" && r.path == "/ws" && r.socket_key is .Some(_) && r.guest is .Some(_)
     let .Some(old) = gateway.parse_request(good.replace("13", "8")) else { return assert false }
     assert old.socket_key is .None
+    for q in ["", "?guest=", "?guest=0123456789abcdef0123456789abcdeg", "?a=1"] {
+        let .Some(r) = gateway.parse_request("GET /ws$q HTTP/1.1\r\n\r\n") else { return assert false }
+        assert r.path == "/ws" && r.guest is .None
+    }
     for bad in ["", "\r\n\r\n", "GET\r\n\r\n", "GET /\r\n\r\n", "GET / HTTP/1.0\r\n\r\n"] {
         assert gateway.parse_request(bad) is .None
     }
@@ -72,127 +76,179 @@ priv fn browse(port: u16, text: str) -> std.os.Fd needs { std.sys.Net } fails { 
     fd
 }
 
-/// Lets the gateway work for a while, then answers what `fd` has received.
-priv fn listen(mut g: gateway.Gateway, fd: std.os.Fd) -> std.bytes.Bytes
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    for _ in 0..10 { g.step(1_000_000)? }
-    let b = std.bytes.Bytes.new()
+
+priv const UPGRADE: str = " HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+priv const KEY: [u8; 32] = [9; 32]
+
+/// A field where nobody has to do anything, and what is said is heard by all.
+@derive(Copy)
+priv struct Meadow {}
+
+impl rampage.Game for Meadow {
+    fn join(mut _g: Self, w: rampage.World, _character: u64, _saved: Option<Vec<u8>>) -> rampage.Entity {
+        rampage.Entity { kind: 1, hp: 100, x: w.size / 2, y: w.size / 2 }
+    }
+    fn message(mut _g: Self, mut w: rampage.World, _from: u32, lane: u64, bytes: [u8]) {
+        w.tell_near(w.size / 2, w.size / 2, w.size, lane, bytes)
+    }
+    fn tick(mut _g: Self, mut w: rampage.World) {
+        for i in 0..w.entities.len() { w.entities[i].x += w.entities[i].input.dx.to_i32() + 1 }
+    }
+    fn save(_g: Self, _e: rampage.Entity) -> Vec<u8> { [] }
+}
+
+/// Runs the server and the gateway side by side for `ticks` ticks.
+priv fn play(mut server: rampage.Server<Meadow>, fd: std.os.Fd, mut g: gateway.Gateway, ticks: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.tasks.Tasks } fails { std.sys.IoError } {
+    for _ in 0..ticks {
+        std.sim.ClockCtrl.advance(50_000_000)
+        for _ in 0..3 { g.step(0)? }
+        server.receive(fd, std.sys.Clock.now(), rampage.unix_now())
+        shelve(mut server, fd)
+        server.tick(fd, std.sys.Clock.now())
+        shelve(mut server, fd)
+    }
+    for _ in 0..3 { g.step(0)? }
+}
+
+/// A database that remembers nothing.
+priv fn shelve(mut server: rampage.Server<Meadow>, fd: std.os.Fd) needs { std.sys.Net } {
+    for w in std.mem.take(mut server.books.work) {
+        match w {
+            .Load { character } => server.loaded(fd, character, 0, .None)
+            .Save { ticket, .. } => server.saved(fd, ticket)
+        }
+    }
+}
+
+/// Everything `fd` has received.
+priv fn collect(fd: std.os.Fd, mut b: std.bytes.Bytes) needs { std.sys.Net } {
     while true {
-        let n = try { std.sys.Net.recv(fd, mut b)? } catch { std.sys.IoError { .. } => break }
-        if n == 0 { break }
+        let n = try { std.sys.Net.recv(fd, mut b)? } catch { std.sys.IoError { .. } => return }
+        if n == 0 { return }
     }
-    b
 }
 
-priv const UPGRADE: str = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+/// The payloads in a stream of whole frames, without the answer to the upgrade.
+priv fn messages(b: std.bytes.Bytes) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    if b.len() > 4 && b.byte(0) == 'H' { at = std.bytes.find(b, 0, b.len(), b"\r\n\r\n") + 4 }
+    while at < b.len() {
+        let end = at + gateway.sent_frame_bytes(b, at)
+        assert end <= b.len()
+        let from = if b.byte(at + 1) < 126 { at + 2 } else { at + 4 }
+        if b.byte(at) == 0x82 { all.push(b.view_range(from, end).to_vec()) }
+        at = end
+    }
+    all
+}
 
-test "messages cross to UDP and back, and files are served" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
-        let game = std.sys.bind_udp(local())?
-        defer std.sys.Net.close_quiet(move game)
-        std.sys.Net.set_nonblocking(game, true)?
-        let stranger = std.sys.bind_udp(local())?
-        defer std.sys.Net.close_quiet(move stranger)
-        let server = std.sys.SocketAddr.localhost(std.sys.Net.local_port(game)?)
+priv fn open_server_socket() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(local())?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+test "a browser joins, walks, talks, and leaves when its tab closes" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic, std.sys.Random.Live,
+    } {
+        let fd = open_server_socket()?
+        defer std.sys.Net.close_quiet(move fd)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let server = rampage.Server.new(Meadow {}, KEY, 1, rampage.Config { world_size: 100_000 })?
         let assets: Vec<gateway.Asset> = [gateway.Asset { path: "/index.html", mime: "text/html", body: std.bytes.of_str("hello") }]
-        let g = gateway.Gateway.open(local(), gateway.Config { server, max_conns: 2 }, move assets)?
+        let g = gateway.Gateway.open(local(), move gateway.Config { server: addr, key: KEY }, move assets)?
         defer g.close()
-        let port = g.port()?
+        let b = std.bytes.Bytes.new()
 
-        let page = browse(port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")?
+        let page = browse(g.port()?, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")?
         defer std.sys.Net.close_quiet(move page)
-        let got = listen(mut g, page)?.to_str()?
-        assert got.starts_with("HTTP/1.1 200 OK\r\n") && got.ends_with("\r\n\r\nhello")
-        assert g.connections() == 0
+        play(mut server, fd, mut g, 2)?
+        collect(page, mut b)
+        assert std.bytes.ends_with(b, b"\r\n\r\nhello") && g.connections() == 0
 
-        let player = browse(port, UPGRADE)?
+        let player = browse(g.port()?, "GET /ws?guest=0123456789abcdef0123456789abcdef$UPGRADE")?
         defer std.sys.Net.close_quiet(move player)
-        let hello = listen(mut g, player)?.to_str()?
-        assert hello.starts_with("HTTP/1.1 101 ") && hello.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
-
-        // Two messages and a ping in one read.
-        let b = std.bytes.Bytes.new()
-        push_masked(mut b, 0x82, b"one")
-        push_masked(mut b, 0x89, b"?")
-        push_masked(mut b, 0x82, b"two")
-        std.sys.Net.send(player, b)?
-        assert std.bytes.eq(listen(mut g, player)?, b"\x8A\x01?")
+        play(mut server, fd, mut g, 10)?
+        assert server.players() == 1
+        assert server.world.entities[0].character == gateway.guest_character(b"0123456789abcdef0123456789abcdef")
         b.clear()
-        let from = std.sys.Net.recv_from(game, mut b, 2048)?.addr
-        let _ = std.sys.Net.recv_from(game, mut b, 2048)?
-        assert std.bytes.eq(b, b"onetwo")
+        rampage.encode_move(0, rampage.Input { seq: 1, dx: 50 }, mut b)
+        let say = std.bytes.Bytes.new()
+        push_masked(mut say, 0x82, b)
+        push_masked(mut say, 0x82, b"\x05\x01hey")
+        push_masked(mut say, 0x82, b"\x05\x09no such lane")
+        push_masked(mut say, 0x82, b"nonsense")
+        push_masked(mut say, 0x89, b"?")
+        std.sys.Net.send(player, say)?
+        play(mut server, fd, mut g, 10)?
+        assert server.world.entities[0].input.dx == 50
 
-        // Only the game server may answer.
-        let _ = std.sys.Net.send_to(stranger, from, b"evil")?
-        let _ = std.sys.Net.send_to(game, from, b"pong")?
-        assert std.bytes.eq(listen(mut g, player)?, b"\x82\x04pong")
-
-        // A text message ends the connection.
         b.clear()
-        push_masked(mut b, 0x81, b"hi")
-        std.sys.Net.send(player, b)?
-        assert std.bytes.eq(listen(mut g, player)?, b"\x88\x02\x03\xEB")
-        assert g.connections() == 0
-        assert g.stats == gateway.Stats { up: 2, down: 1 }
+        collect(player, mut b)
+        assert b.to_str_range(0, 12)? == "HTTP/1.1 101"
+        let heard = messages(b)
+        assert heard[0][0] == rampage.MSG_WELCOME
+        assert heard.any { m => m[0] == rampage.MSG_SNAPSHOT }
+        assert heard.filter({ m => m[0] == rampage.MSG_MAIL }) == [b"\x05\x01hey".to_vec()]
+
+        // The same guest in another tab takes over, and nothing follows the first tab's close frame.
+        let tab = browse(g.port()?, "GET /ws?guest=0123456789abcdef0123456789abcdef$UPGRADE")?
+        defer std.sys.Net.close_quiet(move tab)
+        play(mut server, fd, mut g, 10)?
+        b.clear()
+        collect(player, mut b)
+        assert std.bytes.ends_with(b, b"\x82\x02\x14\x01\x88\x02\x03\xE8")
+        assert server.players() == 1 && g.connections() == 1
+
+        std.sys.Net.shutdown_write(tab)?
+        play(mut server, fd, mut g, 3)?
+        assert server.players() == 0 && g.connections() == 0
     }
 }
 
-test "silent connections are dropped, and so are too many" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
-        let g = gateway.Gateway.open(local(), gateway.Config { server: local(), max_conns: 2 }, [])?
+test "a slow browser loses old snapshots but no mail" {
+    let out = gateway.Outgoing { tx: std.bytes.Bytes.new(), kept: std.bytes.Bytes.new(), snapshots: std.bytes.Bytes.new() }
+    let dropped: u64 = 0
+    for i in 0..10u8 {
+        gateway.push_frame(mut out.kept, gateway.BINARY, [rampage.MSG_MAIL, i])
+        let snapshot = Vec.filled<u8>(100 + i.to_u64() * 10, i)
+        gateway.push_frame(mut out.snapshots, gateway.BINARY, snapshot)
+        dropped += out.shed(500)
+    }
+    assert out.refill()
+    let got = messages(out.tx)
+    for i in 0..10u8 { assert got[i.to_u64()] == [rampage.MSG_MAIL, i] }
+    assert got.len() == 20 - dropped && dropped > 0
+    assert got[got.len() - 1] == Vec.filled<u8>(190, 9)
+    assert !out.refill()
+}
+
+test "a browser is told when the server doesn't answer, and silent connections are dropped" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live,
+    } {
+        let g = gateway.Gateway.open(local(), move gateway.Config { server: std.sys.SocketAddr.localhost(9), key: KEY, max_conns: 2 }, [])?
         defer g.close()
-        let port = g.port()?
-        let socks = Vec.new_linear<std.os.Fd>()
-        defer socks.drain_with { move s => std.sys.Net.close_quiet(move s) }
-        for _ in 0..3 { socks.push_linear(browse(port, "GET ")?) }
-        for _ in 0..10 { g.step(1_000_000)? }
+        let player = browse(g.port()?, "GET /ws?guest=0123456789abcdef0123456789abcdef$UPGRADE")?
+        defer std.sys.Net.close_quiet(move player)
+        let mute = browse(g.port()?, "GET ")?
+        defer std.sys.Net.close_quiet(move mute)
+        let extra = browse(g.port()?, "GET ")?
+        defer std.sys.Net.close_quiet(move extra)
+        for _ in 0..5 { g.step(0)? }
         assert g.connections() == 2
-        std.sim.ClockCtrl.advance(12_000_000_000)
-        for _ in 0..3 { g.step(1_000_000)? }
-        assert g.connections() == 0
-    }
-}
-
-test "a browser that stops reading gets the newest datagrams, whole" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
-        let game = std.sys.bind_udp(local())?
-        defer std.sys.Net.close_quiet(move game)
-        std.sys.Net.set_nonblocking(game, true)?
-        let server = std.sys.SocketAddr.localhost(std.sys.Net.local_port(game)?)
-        let g = gateway.Gateway.open(local(), gateway.Config { server }, [])?
-        defer g.close()
-        let player = browse(g.port()?, UPGRADE)?
-        defer std.sys.Net.close_quiet(move player)
-        let _ = listen(mut g, player)?
+        std.sim.ClockCtrl.advance(9_000_000_000)
+        for _ in 0..3 { g.step(0)? }
+        assert g.connections() == 1
         let b = std.bytes.Bytes.new()
-        push_masked(mut b, 0x82, b"hi")
-        std.sys.Net.send(player, b)?
-        for _ in 0..3 { g.step(1_000_000)? }
-        b.clear()
-        let from = std.sys.Net.recv_from(game, mut b, 2048)?.addr
-
-        let count: u64 = 2000
-        for k in 0..count {
-            b.clear()
-            b.resize(1200, 0)
-            b.put_u64_le(0, k)
-            let _ = std.sys.Net.send_to(game, from, b)?
-            if k % 8 == 7 { g.step(1_000_000)? }
-        }
-        assert g.stats.dropped > 0
-
-        b.clear()
-        for _ in 0..200 { b.push_bytes(listen(mut g, player)?) }
-        let at: u64 = 0
-        let heard: u64 = 0
-        let last: u64 = 0
-        while at < b.len() {
-            assert b.byte(at) == 0x82 && gateway.sent_frame_bytes(b, at) == 1204
-            last = std.bytes.load_u64_le(b, at + 4)
-            heard += 1
-            at += 1204
-        }
-        assert at == b.len() && last == count - 1
-        assert heard + g.stats.dropped == count
+        collect(player, mut b)
+        assert std.bytes.ends_with(b, b"\x82\x02\x14\x02\x88\x02\x03\xE8")
+        std.sim.ClockCtrl.advance(2_000_000_000)
+        for _ in 0..3 { g.step(0)? }
+        assert g.connections() == 0
     }
 }

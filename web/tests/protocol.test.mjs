@@ -1,7 +1,7 @@
 // Run with `node --test web/tests/`.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Session, applySnapshot, encodeHello, encodeMove, newer } from "../protocol.js";
+import { BYE, Session, applySnapshot, encodeMail, encodeMove, newer } from "../protocol.js";
 
 const bytes = (...parts) => new DataView(Uint8Array.from(parts.flat()).buffer);
 const u16 = (n) => [n & 255, (n >> 8) & 255];
@@ -10,9 +10,9 @@ const header = (tick, base, seq, gone, count) => [19, u32(tick), u32(base), u32(
 const fresh = (id, x, y, hp = 100, kind = 1) => [255, u32(id), u16(kind), u16(hp), u32(x), u32(y)].flat();
 
 test("messages have the layout wire.blood reads", () => {
-  assert.deepEqual([...new Uint8Array(encodeHello())], [1, 2, 0, ...Array(10).fill(0)]);
-  const move = encodeMove(Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8), 258, { seq: 3, dx: -127, dy: 127, buttons: 1 });
-  assert.deepEqual([...new Uint8Array(move)], [3, 1, 2, 3, 4, 5, 6, 7, 8, 2, 1, 0, 0, 3, 0, 0, 0, 129, 127, 1]);
+  const move = encodeMove(258, { seq: 3, dx: -127, dy: 127, buttons: 1 });
+  assert.deepEqual([...new Uint8Array(move)], [3, 2, 1, 0, 0, 3, 0, 0, 0, 129, 127, 1]);
+  assert.deepEqual([...new Uint8Array(encodeMail(1, Uint8Array.of(104, 105)))], [5, 1, 104, 105]);
 });
 
 test("a snapshot adds, changes and removes without touching its base", () => {
@@ -45,22 +45,38 @@ test("numbers wrap", () => {
   assert.ok(newer(1, 0) && newer(0, 0xffffffff) && !newer(5, 5) && !newer(4, 5));
 });
 
-test("a session joins, ignores what is old or unreadable, and rejoins after silence", () => {
-  const sent = [];
-  const got = [];
-  const s = new Session((b) => sent.push(new Uint8Array(b)[0]), (snap) => got.push(snap.tick));
-  const still = { dx: 0, dy: 0, buttons: 0 };
-  s.tick(0, still);
-  s.tick(100, still); // too soon to ask again
-  s.receive(bytes([17, 1, 2, 3, 4, 5, 6, 7, 8]).buffer, 110);
-  s.tick(110, still);
-  s.receive(bytes([18], u32(7), u16(20)).buffer, 120);
-  assert.deepEqual([s.phase, s.entity, sent], ["playing", 7, [1, 2]]);
+const welcome = (id, hz = 20) => bytes([18], u32(id), u16(hz), u32(100000)).buffer;
+const still = { dx: 0, dy: 0, buttons: 0 };
+
+test("a session waits to be let in and ignores what is old or unreadable", () => {
+  const sent = [], got = [], mail = [];
+  const s = new Session((b) => sent.push(new Uint8Array(b)[0]), {
+    snapshot: (snap) => got.push(snap.tick), mail: (lane, body) => mail.push([lane, ...body]),
+  });
+  assert.equal(s.tick(0, still), null);
+  s.receive(welcome(7), 120);
+  assert.equal(s.tick(125, still), 1);
+  assert.deepEqual([s.phase, s.entity, s.size, sent], ["playing", 7, 100000, [3]]);
   s.receive(bytes(header(5, 0, 0, [], 1), fresh(7, 0, 0)).buffer, 130);
   s.receive(bytes(header(4, 0, 0, [], 0)).buffer, 131); // late
   s.receive(bytes(header(6, 3, 0, [], 0)).buffer, 132); // builds on one we never had
+  s.receive(welcome(7, 10), 133); // the server slowed down, nothing restarts
   s.receive(bytes(header(7, 5, 0, [], 0)).buffer, 133);
-  assert.deepEqual([got, s.refused, s.tickNo], [[5, 7], 1, 7]);
-  s.tick(3200, still);
-  assert.equal(s.phase, "greeting");
+  s.receive(bytes([5, 1, 9, 9]).buffer, 134);
+  assert.deepEqual([got, s.refused, s.tickNo, s.tickHz, s.seq, mail], [[5, 7], 1, 7, 10, 1, [[1, 9, 9]]]);
+});
+
+test("a session ends with a goodbye or a long silence, and restarts when moved", () => {
+  const s = new Session(() => {});
+  s.receive(welcome(7), 0);
+  s.tick(1, still);
+  s.receive(bytes([21], Array(18).fill(0)).buffer, 2);
+  assert.deepEqual([s.phase, s.seq], ["joining", 0]);
+  s.receive(welcome(3), 5);
+  s.receive(bytes([20, 1]).buffer, 6);
+  assert.deepEqual([s.phase, s.why], ["over", BYE.ELSEWHERE]);
+  const quiet = new Session(() => {});
+  quiet.receive(welcome(7), 0);
+  quiet.tick(10_001, still);
+  assert.deepEqual([quiet.phase, quiet.why], ["over", BYE.LATER]);
 });

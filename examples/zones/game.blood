@@ -44,7 +44,7 @@ priv fn person(e: rampage.Entity) -> cluster.Character {
 
 /// Points a player at `zone`, or asks them to try later while it is down.
 priv fn Land.send_to(g: Land, zone: u32) -> rampage.Door {
-    match g.directory.find(zone, g.now_ns) { .Some(there) => .Elsewhere { addr: there.addr }, .None => .Closed }
+    match g.directory.find(zone, g.now_ns) { .Some(there) => .Elsewhere { place: rampage.Place { addr: there.addr, number: zone } }, .None => .Closed }
 }
 
 impl rampage.Game for Land {
@@ -82,18 +82,19 @@ impl rampage.Game for Land {
 
 /// Hands everyone who stands in a gate to the zone behind it. Call it after each tick.
 pub fn hand_over(mut s: rampage.Server<Land>) {
-    let leaving: Vec<(u32, std.sys.SocketAddr, Vec<u8>)> = []
+    let leaving: Vec<(u32, rampage.Place, Vec<u8>)> = []
     for e in s.world.entities {
         if e.character == 0 { continue }
         let c = person(rampage.Entity { hp: e.hp.saturating_add(1), ..e })
         if s.game.zone.cross(s.game.atlas, s.game.directory, c, s.game.now_ns) is .Go { zone, last } {
-            if s.game.directory.find(zone, s.game.now_ns) is .Some(there) { leaving.push((e.id, there.addr, last.clone())) }
+            if s.game.directory.find(zone, s.game.now_ns) is .Some(there) { leaving.push((e.id, rampage.Place { addr: there.addr, number: zone }, last.clone())) }
         }
     }
-    for (id, addr, last) in move leaving { let _ = s.redirect(id, addr, move last) }
+    for (id, to, last) in move leaving { let _ = s.redirect(id, to, move last) }
 }
 
 /// A client for `character` that logs in at `zone`. A real game asks its login service for the grant.
+/// Crossing the border needs no new one: the old server hands it out, for `Client.follow`.
 pub fn visit(addr: std.sys.SocketAddr, zone: u32, character: u64) -> rampage.Client
     needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
     let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)?

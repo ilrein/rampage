@@ -1,0 +1,97 @@
+/// Where accounts are kept.
+namespace accounts
+
+@derive(Eq)
+pub struct Account {
+    /// As the player typed it. Two names that differ only in capitals are the same name.
+    name: str,
+    /// From `hash_password`; never the password.
+    password: str,
+    /// The permanent character id, the same one `store` files the character under. One account has one
+    /// character for now.
+    character: u64,
+}
+
+/// Somebody has that name already.
+@derive(Copy, Eq, Show)
+pub struct Taken {}
+
+@derive(Eq, Show)
+pub struct Unavailable { why: str = "" }
+
+pub service Directory {
+    fn find(name: str) -> Option<Account> fails { Unavailable }
+    /// Of two people adding the same name at once, one gets `Taken`.
+    fn add(account: Account) fails { Taken, Unavailable }
+}
+
+/// 3 to 20 ASCII letters, digits, `_` or `-`, so no name can be made to look like another with
+/// foreign letters.
+pub fn name_ok(name: str) -> bool {
+    if name.len() < 3 || name.len() > 20 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && !(c >= '0' && c <= '9') && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+/// The form that names are compared in.
+priv fn folded(name: str) -> str { std.text.ascii_lower_str(name) }
+
+/// For tests: forgets everything when it closes.
+pub layer Memory: Directory {
+    let all: std.sync.Shared<std.sync.Mutex<Map<str, Account>>> = std.sync.Shared.new_mutex(Map.new<str, Account>())
+
+    fn find(name: str) -> Option<Account> {
+        std.sync.Shared.with_mutex(all, { m => m.lookup(folded(name)) })
+    }
+    fn add(account: Account) fails { Taken, Unavailable } {
+        let added = std.sync.Shared.with_mutex(all, { mut m =>
+            let key = folded(account.name)
+            if m.contains(key) { false } else {
+                m.insert(key, account.clone())
+                true
+            }
+        })
+        if !added { fail Taken {} }
+    }
+}
+
+@derive(sql.Row)
+priv struct Record { name: str, password: str, character_id: i64 }
+
+/// Call it once at startup. It doesn't use `sql.migrate`, whose one list of versions per database
+/// would clash with `store`'s if both share a database.
+pub fn create_tables() needs { sql.Db } fails { sql.Error } {
+    // Without this, SQLite can lose the last sign-ups in a power cut.
+    if sql.Db.dialect() == .Sqlite { sql.exec_script("PRAGMA synchronous = FULL")? }
+    sql.exec_script(
+        "CREATE TABLE IF NOT EXISTS accounts(name_key VARCHAR(20) PRIMARY KEY, name VARCHAR(20) NOT NULL, password TEXT NOT NULL, character_id BIGINT NOT NULL UNIQUE)",
+    )?
+}
+
+/// In SQLite or PostgreSQL, whichever `sql.Db` is provided.
+pub layer Sql: Directory needs { sql.Db } {
+    fn find(name: str) -> Option<Account> fails { Unavailable } {
+        try { sql_find(name)? } catch { e => fail Unavailable { why: "$e" } }
+    }
+    fn add(account: Account) fails { Taken, Unavailable } {
+        let added = try { sql_add(account)? } catch { e => fail Unavailable { why: "$e" } }
+        if !added { fail Taken {} }
+    }
+}
+
+priv fn sql_find(wanted: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT name, password, character_id FROM accounts WHERE name_key = ${folded(wanted)}".query_opt<Record>()?
+    match move found {
+        .Some(Record { name, password, character_id }) => .Some(Account { name, password, character: character_id.to_u64() })
+        .None => .None
+    }
+}
+
+priv fn sql_add(a: Account) -> bool needs { sql.Db } fails { sql.Error } {
+    let rows = sql"INSERT INTO accounts(name_key, name, password, character_id) VALUES(${folded(a.name)}, ${a.name}, ${a.password}, ${a.character.to_i64()}) ON CONFLICT DO NOTHING".exec()?
+    rows == 1
+}

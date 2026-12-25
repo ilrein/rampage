@@ -1,10 +1,12 @@
 // The arena in a browser: reads the keys, asks the server to move, and draws what it answers.
-import { Session } from "./protocol.js";
+import { BYE, Session } from "./protocol.js";
 import { Trail, Walker } from "./motion.js";
 
 const PLAYER = 1, WOLF = 2, ATTACK = 1;
 const FULL_HP = 100;
 const REACH = 2; // metres, as in examples/arena/game.blood
+const LANE_CHAT = 1;
+const LONGEST_LINE = 200; // bytes, as in the arena
 const VIEW = 40; // metres the server shows around a player
 
 const $ = (id) => document.getElementById(id);
@@ -15,6 +17,7 @@ const trail = new Trail();
 const walker = new Walker();
 const flashes = new Map(); // entity id -> when it was last hurt
 const facing = new Map(); // entity id -> angle
+const sayings = new Map(); // entity id -> what they last said, and when
 let me = null;
 let ping = null;
 const sentAt = new Map(); // input number -> when it was sent
@@ -22,29 +25,45 @@ const sentAt = new Map(); // input number -> when it was sent
 // --- The connection ---------------------------------------------------------------------------
 
 let socket = null;
+let session = null;
 let retry = 500;
 let opened = 0;
 let timer = 0;
 let timerHz = 0;
 
-const session = new Session(
-  (message) => { if (socket?.readyState === WebSocket.OPEN) socket.send(message); },
-  onSnapshot,
-);
+/** A secret that stands for this browser's character, so that it's still ours next time. */
+function guest() {
+  let id = null;
+  try { id = localStorage.getItem("rampage-guest"); } catch { /* storage is blocked */ }
+  if (!/^[0-9a-f]{32}$/.test(id ?? "")) {
+    id = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    try { localStorage.setItem("rampage-guest", id); } catch { /* a new character every visit, then */ }
+  }
+  return id;
+}
+const guestId = guest();
 
 function connect() {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-  socket = new WebSocket(`${scheme}//${location.host}/ws`);
-  socket.binaryType = "arraybuffer";
-  socket.onopen = () => { retry = 500; opened = performance.now(); };
-  socket.onmessage = (e) => session.receive(e.data, performance.now());
-  socket.onclose = () => {
+  const mine = new WebSocket(`${scheme}//${location.host}/ws?guest=${guestId}`);
+  socket = mine;
+  mine.binaryType = "arraybuffer";
+  session = new Session((message) => { if (mine.readyState === WebSocket.OPEN) mine.send(message); }, { snapshot: onSnapshot, mail: onMail });
+  mine.onopen = () => { opened = performance.now(); };
+  mine.onmessage = (e) => {
+    session.receive(e.data, performance.now());
+    if (session.phase === "playing") retry = 500;
+  };
+  mine.onclose = () => {
     opened = 0;
-    session.phase = "greeting";
+    if (session.phase !== "over") { session.phase = "over"; session.why = null; }
+    // Coming back by ourselves would throw the other tab out, and it us, for ever.
+    if (session.why === BYE.ELSEWHERE) return;
     setTimeout(connect, retry);
     retry = Math.min(retry * 2, 8000);
   };
 }
+$("again").addEventListener("click", () => { session.why = null; connect(); });
 
 function onSnapshot(snap) {
   const mine = snap.seen.find((e) => e.id === session.entity);
@@ -72,13 +91,48 @@ function step() {
     timer = setInterval(step, 1000 / timerHz);
   }
   const input = readInput();
-  if (socket?.readyState === WebSocket.OPEN) {
+  if (socket.readyState === WebSocket.OPEN) {
     const seq = session.tick(now, input);
+    if (session.phase === "over") socket.close();
     if (seq === 1) sentAt.clear(); // joined afresh
-    if (seq !== null) { tapped = false; sentAt.set(seq, now); walker.step(seq, input, now); }
+    if (seq !== null) { tapped = false; sentAt.set(seq, now); walker.tickMs = 1000 / session.tickHz; walker.size = session.size; walker.step(seq, input, now); }
   }
   showStatus(now);
 }
+
+// --- Chat -------------------------------------------------------------------------------------
+
+function onMail(lane, body) {
+  if (lane !== LANE_CHAT || body.length < 5) return;
+  const id = new DataView(body.buffer, body.byteOffset).getUint32(0, true);
+  const text = new TextDecoder().decode(body.subarray(4));
+  sayings.set(id, { text, at: performance.now() });
+  const line = document.createElement("li");
+  const who = document.createElement("b");
+  who.textContent = nameOf(id);
+  if (id === session.entity) who.className = "you";
+  line.append(who, " ", text);
+  $("log").append(line);
+  while ($("log").children.length > 50) $("log").firstChild.remove();
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+/** The server has no names yet, so everyone goes by a number. */
+const nameOf = (id) => id === session.entity ? "You" : `Player ${id}`;
+
+$("say").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const bytes = new TextEncoder().encode($("words").value.trim());
+  if (bytes.length > LONGEST_LINE) return toast("That’s too long to shout");
+  if (bytes.length) session.mail(LANE_CHAT, bytes);
+  $("words").value = "";
+  $("words").blur();
+});
+$("words").addEventListener("focus", () => held.clear());
+$("words").addEventListener("keydown", (e) => {
+  e.stopPropagation(); // letters are words here, not steps
+  if (e.key === "Escape") $("words").blur();
+});
 
 // --- Input ------------------------------------------------------------------------------------
 
@@ -101,6 +155,7 @@ function readInput() {
 
 addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === "Enter" && !$("chat").hidden) { e.preventDefault(); $("words").focus(); return; }
   if (!KEYS[e.code] && e.code !== "Space") return;
   e.preventDefault();
   held.add(e.code);
@@ -109,7 +164,7 @@ addEventListener("keydown", (e) => {
 });
 addEventListener("keyup", (e) => held.delete(e.code));
 addEventListener("blur", () => held.clear()); // the keyup may go to another window
-addEventListener("pagehide", () => session.leave());
+addEventListener("pagehide", () => session?.leave());
 
 function moveStick(e) {
   const r = $("stick").getBoundingClientRect();
@@ -147,15 +202,21 @@ function toast(text) {
 }
 
 const touch = matchMedia("(pointer: coarse)").matches;
+if (touch) $("words").placeholder = "Say something";
 
 function showStatus(now) {
   const playing = session.phase === "playing" && me !== null;
   $("cover").hidden = playing;
+  $("chat").hidden = !playing;
+  $("again").hidden = session.why !== BYE.ELSEWHERE;
   $("vitals").hidden = $("line").hidden = !playing;
   $("keys").hidden = !playing || touch;
   $("stick").hidden = $("strike").hidden = !playing || !touch;
   if (!playing) {
-    $("status").textContent = !opened ? "Can’t reach the gateway. Trying again…"
+    $("status").textContent = session.why === BYE.ELSEWHERE ? "You’re playing in another tab."
+      : session.why === BYE.FULL ? "The arena is full. Trying again…"
+      : session.why === BYE.LATER ? "The game server isn’t answering. Trying again…"
+      : !opened ? "Can’t reach the gateway. Trying again…"
       : now - opened > 3000 ? "The game server isn’t answering. Is it running?"
       : "Joining the arena…";
     return;
@@ -194,7 +255,7 @@ function grain(x, y, salt) {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-function drawGround(cx, cy) {
+function drawGround(cx, cy, edge) {
   const x0 = cx - width / 2 / scale, y0 = cy - height / 2 / scale;
   const x1 = cx + width / 2 / scale, y1 = cy + height / 2 / scale;
   g.fillStyle = "#23372f";
@@ -205,7 +266,7 @@ function drawGround(cx, cy) {
   for (let ty = Math.floor(y0 / TILE); ty * TILE < y1; ty++) {
     for (let tx = Math.floor(x0 / TILE); tx * TILE < x1; tx++) {
       const px = (tx * TILE - x0) * scale, py = (ty * TILE - y0) * scale;
-      const outside = tx < 0 || ty < 0; // beyond the world's edge
+      const outside = tx < 0 || ty < 0 || tx * TILE >= edge || ty * TILE >= edge; // beyond the world's edge
       if (outside || (tx + ty) % 2) {
         g.fillStyle = outside ? "#14211c" : "#263c33";
         g.fillRect(px, py, size + 1, size + 1);
@@ -285,6 +346,27 @@ function drawEntity(e, x, y, now) {
   }
 }
 
+function drawSaying(id, x, y, now) {
+  const said = sayings.get(id);
+  if (!said) return;
+  const left = 6000 - (now - said.at);
+  if (left <= 0) { sayings.delete(id); return; }
+  const text = said.text.length > 40 ? `${said.text.slice(0, 39)}…` : said.text;
+  g.font = "600 14px ui-rounded, system-ui, sans-serif";
+  const w = g.measureText(text).width + 20, top = y - 1.4 * scale - 34;
+  g.globalAlpha = Math.min(1, left / 500);
+  g.fillStyle = "#f1ecd9";
+  g.beginPath();
+  g.roundRect(x - w / 2, top, w, 26, 8);
+  g.moveTo(x - 6, top + 26); g.lineTo(x, top + 33); g.lineTo(x + 6, top + 26);
+  g.fill();
+  g.fillStyle = "#14211c";
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.fillText(text, x, top + 13.5);
+  g.globalAlpha = 1;
+}
+
 function drawStrike(x, y, now) {
   const beat = (now % 300) / 300;
   g.strokeStyle = `rgba(244, 185, 66, ${0.9 - beat * 0.7})`;
@@ -308,7 +390,7 @@ function draw() {
   const now = performance.now();
   const eye = walker.at(now);
   const cx = eye.x / 1000, cy = eye.y / 1000;
-  drawGround(cx, cy);
+  drawGround(cx, cy, session.size / 1000 || Infinity);
   const place = (e) => [(e.x / 1000 - cx) * scale + width / 2, (e.y / 1000 - cy) * scale + height / 2];
   const everyone = trail.at(now, session.tickHz);
   const shown = new Set();
@@ -322,7 +404,9 @@ function draw() {
   turn(me.id, input.dx, input.dy);
   if (input.buttons & ATTACK) drawStrike(width / 2, height / 2, now);
   drawEntity({ ...me, x: eye.x, y: eye.y }, width / 2, height / 2, now);
-  for (const map of [facing, flashes]) for (const id of map.keys()) if (!shown.has(id) && id !== me.id) map.delete(id);
+  for (const e of everyone) if (e.id !== me.id) drawSaying(e.id, ...place(e), now); // above every body
+  drawSaying(me.id, width / 2, height / 2, now);
+  for (const map of [facing, flashes, sayings]) for (const id of map.keys()) if (!shown.has(id) && id !== me.id) map.delete(id);
 }
 
 resize();

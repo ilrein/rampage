@@ -186,10 +186,12 @@ pub fn SessionKeys.proves(s: SessionKeys, proof: [u8]) -> bool {
 pub struct SpentTickets {
     priv until: Map<u64, u64>,
     priv next_sweep: u64,
+    /// The latest time seen. The system's clock can be set back, which mustn't revive a forgotten ticket.
+    priv latest: u64,
 }
 
 pub fn SpentTickets.new() -> SpentTickets {
-    SpentTickets { until: Map.new<u64, u64>(), next_sweep: 0 }
+    SpentTickets { until: Map.new<u64, u64>(), next_sweep: 0, latest: 0 }
 }
 
 /// How many tickets are remembered.
@@ -199,10 +201,12 @@ pub fn SpentTickets.len(s: SpentTickets) -> u64 { s.until.len() }
 /// who sees a ticket could use it up. When a login is resent because the welcome was lost, look for
 /// the live session first and answer that instead.
 pub fn SpentTickets.spend(mut s: SpentTickets, t: Ticket, now: u64) -> bool {
-    if now >= t.expires || s.until.contains(t.session) { return false }
-    if now >= s.next_sweep {
-        s.until.retain({ (_id: u64, expires: u64) -> bool => expires > now })
-        s.next_sweep = now + 10
+    s.latest = std.num.max(s.latest, now)
+    if s.latest >= t.expires || s.until.contains(t.session) { return false }
+    if s.latest >= s.next_sweep {
+        let latest = s.latest
+        s.until.retain({ (_id: u64, expires: u64) -> bool => expires > latest })
+        s.next_sweep = latest + 10
     }
     s.until.insert(t.session, t.expires)
     true

@@ -1,0 +1,141 @@
+/// How two players come to agree on a trade: one asks, the other accepts, both put things on the
+/// table, both confirm. It does no I/O and moves no goods. Once both have confirmed, the game works
+/// out what each character has afterwards and saves the two in one transaction.
+///
+/// What is on the table is bytes that the game reads and writes, so an offer can hold whatever the
+/// game has. The game must check that a player still owns what they offer when the trade is agreed.
+namespace rampage
+
+/// The longest offer, so that it fits in one guaranteed message with room for the game's header.
+pub const MAX_OFFER: u64 = 900
+
+/// Someone who asked for a trade and has had no answer. An ask ties up only the one who asks, so
+/// nobody can be kept from trading by being asked.
+@derive(Copy)
+priv struct Ask {
+    from: u64,
+    to: u64,
+}
+
+@derive(Eq, Show)
+pub struct Side {
+    character: u64,
+    /// What this side gives.
+    offer: Vec<u8>,
+    confirmed: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct Trade {
+    a: Side,
+    b: Side,
+    /// Names exactly what is on the table. It changes with every offer and never comes back, in this
+    /// trade or any other.
+    revision: u64,
+    /// Both have confirmed. From here on, only `finish` ends the trade.
+    agreed: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Confirm {
+    /// There is no such trade, or the table has changed since: show the player the new offers.
+    Outdated,
+    /// The other side hasn't confirmed yet.
+    Waiting,
+    /// Both agree. This is answered once per trade.
+    Agreed,
+}
+
+/// Every ask and trade on one server. A character is in at most one trade.
+pub struct Trades {
+    priv asks: Vec<Ask>,
+    priv open: Vec<Trade>,
+    priv last_revision: u64,
+}
+
+pub fn Trades.new() -> Trades { Trades { asks: [], open: [], last_revision: 0 } }
+
+priv fn Trades.index(t: Trades, character: u64) -> Option<u64> {
+    for i in 0..t.open.len() {
+        if t.open[i].a.character == character || t.open[i].b.character == character { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Trades.new_revision(mut t: Trades) -> u64 {
+    t.last_revision += 1
+    t.last_revision
+}
+
+/// The trade that `character` is in.
+pub fn Trades.find(t: Trades, character: u64) -> Option<view Trade> {
+    let .Some(i) = t.index(character) else { return .None }
+    t.open.get_view(i)
+}
+
+/// `from` asks `to` for a trade, instead of anyone asked before. `false` if `from` is already in one
+/// or asks themselves. The game decides who may ask whom, such as only players close by.
+pub fn Trades.ask(mut t: Trades, from: u64, to: u64) -> bool {
+    if from == to || t.index(from) is .Some(_) { return false }
+    t.asks.retain { a => a.from != from }
+    t.asks.push(Ask { from, to })
+    true
+}
+
+/// `to` accepts what `from` asked. Answers the first revision, with nothing on the table, or `None`
+/// if `from` no longer asks or either is in a trade.
+pub fn Trades.accept(mut t: Trades, to: u64, from: u64) -> Option<u64> {
+    let .Some(_) = t.asks.find_index { a => a.from == from && a.to == to } else { return .None }
+    if t.index(from) is .Some(_) || t.index(to) is .Some(_) { return .None }
+    t.asks.retain { a => a.from != from && a.from != to }
+    let revision = t.new_revision()
+    t.open.push(Trade {
+        a: Side { character: from, offer: [] }, b: Side { character: to, offer: [] }, revision,
+    })
+    .Some(revision)
+}
+
+/// Replaces all that `character` gives, and takes back both confirmations: nobody can swap the goods
+/// after the other side has said yes. Answers the new revision, or `None` if there is no trade, it
+/// is already agreed, or the offer is longer than `MAX_OFFER`.
+pub fn Trades.offer(mut t: Trades, character: u64, offer: [u8]) -> Option<u64> {
+    if offer.len() > MAX_OFFER { return .None }
+    let .Some(i) = t.index(character) else { return .None }
+    if t.open[i].agreed { return .None }
+    let copy = Vec.with_capacity<u8>(offer.len())
+    copy.push_bytes(offer)
+    if t.open[i].a.character == character { t.open[i].a.offer = move copy } else { t.open[i].b.offer = move copy }
+    t.open[i].a.confirmed = false
+    t.open[i].b.confirmed = false
+    let revision = t.new_revision()
+    t.open[i].revision = revision
+    .Some(revision)
+}
+
+/// `character` agrees to what they saw as `revision`. A confirmation that crossed a new offer on its
+/// way here names the old revision, and counts for nothing.
+pub fn Trades.confirm(mut t: Trades, character: u64, revision: u64) -> Confirm {
+    let .Some(i) = t.index(character) else { return .Outdated }
+    if t.open[i].agreed || t.open[i].revision != revision { return .Outdated }
+    if t.open[i].a.character == character { t.open[i].a.confirmed = true } else { t.open[i].b.confirmed = true }
+    if !t.open[i].a.confirmed || !t.open[i].b.confirmed { return .Waiting }
+    t.open[i].agreed = true
+    .Agreed
+}
+
+/// Ends what `character` asked for or is in; call it too when they leave. Answers the other side of
+/// the trade it ended, to tell them. An agreed trade can't be cancelled: it may be stored already.
+pub fn Trades.cancel(mut t: Trades, character: u64) -> Option<u64> {
+    t.asks.retain { a => a.from != character }
+    let .Some(i) = t.index(character) else { return .None }
+    if t.open[i].agreed { return .None }
+    let .Some(gone) = t.open.try_remove(i) else { return .None }
+    .Some(if gone.a.character == character { gone.b.character } else { gone.a.character })
+}
+
+/// Takes out the agreed trade of `character`, once it is known whether it was stored.
+pub fn Trades.finish(mut t: Trades, character: u64) -> Option<Trade> {
+    let .Some(i) = t.index(character) else { return .None }
+    if !t.open[i].agreed { return .None }
+    t.open.try_remove(i)
+}

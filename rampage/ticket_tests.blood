@@ -89,10 +89,13 @@ test "a ticket works once, and spent tickets are forgotten after they expire" {
         let t = rampage.Ticket { character: 1, session: i, expires: 100 + i, secret: [0; 32] }
         assert spent.spend(t, 50)
         assert !spent.spend(t, 51)
-        assert !spent.spend(t, 100 + i)
     }
     assert spent.len() == 20
     let later = rampage.Ticket { character: 1, session: 1000, expires: 300, secret: [0; 32] }
     assert spent.spend(later, 200)
     assert spent.len() == 1
+    assert !spent.spend(rampage.Ticket { character: 1, session: 2000, expires: 200, secret: [0; 32] }, 200)
+    // The clock goes back. A forgotten ticket must not work a second time.
+    let old = rampage.Ticket { character: 1, session: 5, expires: 105, secret: [0; 32] }
+    assert !spent.spend(old, 60)
 }

@@ -3,21 +3,26 @@
 An experimental server framework for massively multiplayer online role-playing games, written in
 [Blood](https://github.com/anomalyco/blood).
 
-You write the rules of the game. Rampage runs the world at a fixed tick, keeps track of players over
-UDP, and sends each of them only what is near them.
+You write the rules of the game. Rampage runs the world at a fixed tick, logs players in, encrypts
+their traffic, sends each of them only what is near them, delivers chat, and saves their characters.
 
-> **This is an experiment.** Blood is early pre-alpha, and so is Rampage. There are no accounts, no
-> saved characters and no encryption yet. Don't run it for real players.
+> **This is an experiment.** Blood is early pre-alpha, and so is Rampage. Nobody has audited Blood's
+> cryptography or our use of it. Don't run it for real players.
 
 ## Try it
 
 You need Linux or macOS and Blood 0.0.23 ([how to install it](https://github.com/anomalyco/blood#get-started)).
 
 ```sh
+blood pkg fetch                                        # once: the database packages
 blood test
 blood run --release arena.server.main                  # the example game, on UDP port 7777
 blood run --release arena.bots.main -- 1000 10         # in another terminal: 1,000 bots for 10 s
 ```
+
+Set `RAMPAGE_DB=world.db` to keep characters in a SQLite file, and stop the server with Ctrl-C to save
+everyone first. Set `RAMPAGE_KEY` to 64 hex digits (`openssl rand -hex 32`) in both terminals to lock out
+anyone without the key.
 
 ## Write a game
 
@@ -27,21 +32,34 @@ A game is a type that implements `rampage.Game`:
 struct Meadow {}
 
 impl rampage.Game for Meadow {
-    // Where a new player starts.
-    fn join(mut _g: Self, w: rampage.World) -> rampage.Entity {
-        rampage.Entity { kind: 1, hp: 100, x: w.size / 2, y: w.size / 2 }
+    // Someone enters the world. `saved` is what `save` answered last time, or `None` for a new character.
+    fn join(mut _g: Self, w: rampage.World, _character: u64, saved: Option<Vec<u8>>) -> rampage.Entity {
+        let x = if saved is .Some(d) { std.bytes.load_u32_le(d, 0).to_i32() } else { w.size / 2 }
+        rampage.Entity { kind: 1, hp: 100, x, y: w.size / 2 }
     }
 
     // One tick of the world. Players' inputs are already in the entities.
     fn tick(mut _g: Self, mut w: rampage.World) {
-        for i in 0..w.entities.len() {
-            let input = w.entities[i].input
-            w.entities[i].x += input.dx.to_i32()
-            w.entities[i].y += input.dy.to_i32()
-        }
+        for i in 0..w.entities.len() { w.entities[i].x += w.entities[i].input.dx.to_i32() }
+    }
+
+    // A player said something. Everyone within 20 m hears it.
+    fn message(mut _g: Self, mut w: rampage.World, from: u32, lane: u64, bytes: [u8]) {
+        let .Some(at) = w.find(from) else { return }
+        w.tell_near(w.entities[at].x, w.entities[at].y, 20_000, lane, bytes)
+    }
+
+    // What to remember about a player.
+    fn save(_g: Self, e: rampage.Entity) -> Vec<u8> {
+        let d: Vec<u8> = []
+        d.push_u32_le(e.x.to_u32())
+        d
     }
 }
 ```
+
+The compiler holds you to it: these functions can't reach the network, a file or the clock, so a game
+rule can never make the world wait, and tests can replay any moment exactly.
 
 [`examples/arena`](examples/arena) is a whole game: movement, wolves, attacks and respawning, with a
 server and load-test bots.
@@ -59,36 +77,60 @@ server and load-test bots.
   is one packet of at most 1,200 bytes, and what doesn't fit waits for the next.
 - **Every core.** The game's rules run on one thread, so they stay simple. Then all cores build and send
   the snapshots.
-- **Joining takes a round trip.** The server answers `Hello` with a token derived from a secret and the
-  sender's address, and stores nothing until that token comes back. Forged addresses can't join, fill
-  memory or turn the server into a traffic amplifier.
+- **Slow motion instead of stutter.** When a battle is too big for the machine, ticks get longer, down to
+  a quarter of the normal speed, and every client is told. The idea comes from EVE Online.
+- **Guaranteed messages.** Positions may get lost, because newer ones follow. Chat, loot and trades may not, so
+  they travel in numbered lanes that arrive once and in order. A lost message in one lane doesn't hold up another.
+- **Tickets, not passwords.** The game server never sees a password. A login service that shares a key with it
+  hands out a ticket that is good for one character, one server, one use and a short time.
+- **Sealed packets.** Every packet after the login is encrypted and signed with ChaCha20-Poly1305, and a
+  copied packet is refused. A player whose phone changes networks just keeps playing.
+- **No memory for strangers.** Until someone proves that they receive mail at their address and shows a valid
+  ticket, the server remembers nothing about them, so forged addresses can't fill it up.
+- **Saves never block.** Characters are saved every 30 seconds and on leaving, by a task of its own. Each save
+  carries a version number, so a server that froze and came back can't undo what happened since.
 - **Whole-number positions**, in millimetres, so movement is the same on every machine.
 
 The tests run the real server and real clients on Blood's simulated network and clock, dropping one
 packet in three and delaying the rest by up to 120 ms.
 
+| Folder | What's in it |
+|---|---|
+| [`rampage`](rampage) | The server, the client, the protocol and the world |
+| [`store`](store) | Saved characters, in SQLite, PostgreSQL or memory |
+| [`cluster`](cluster) | Splitting the world over several servers |
+| [`gateway`](gateway), [`web`](web) | Playing in a browser |
+| [`examples/arena`](examples/arena) | A small game, and bots to load it |
+
 ## How fast is it?
 
-Measured on 25 December 2026 on a 4-core cloud machine, with the bots on the same machine, at 20 ticks a
-second. 100% means one full core.
+Measured on 25 December 2026 on a 4-core cloud machine, with the bots on the same machine and with encryption
+and chat on. 100% means one full core.
 
-| Players | Field | Server CPU | Sent per player | Ticks skipped |
+| Players | Field | Server CPU | Sent per player | Ticks a second |
 |---|---|---|---|---|
-| 1,000 | 1 km × 1 km | 15% | 5 kbit/s | none |
-| 1,000 | 100 m × 100 m | 72% | 150 kbit/s | none |
-| 2,000 | 100 m × 100 m | 183% | 175 kbit/s | none |
+| 1,000 | 1 km × 1 km | 17% | 10 kbit/s | 20 |
+| 3,000 | 1 km × 1 km | 50% | 15 kbit/s | 20 |
+| 1,000 | 100 m × 100 m | 75% | 160 kbit/s | 20 |
+| 2,000 | 100 m × 100 m | 203% | 180 kbit/s | 20 |
+| 3,000 | 100 m × 100 m | 298% | 175 kbit/s | 19 |
+| 4,000 | 60 m × 60 m | 303% | 120 kbit/s | 10, in slow motion |
 
-The first version, which used one core and sent everything every time, could not keep up with the last
-row. These are single short runs over loopback, not the internet.
+These are single 8-second runs over loopback, not the internet. In the last two rows the bots compete with the
+server for the same cores, and 1% to 4% of them weren't in the game at the end.
 
 ## What's next
 
-1. **Guaranteed messages:** chat, trades and loot, which must arrive.
-2. **Saved characters:** log in, leave, and come back where you were.
-3. **Encryption:** tokens and inputs travel in the clear today, so someone on the network path can
-   read or take over a session.
-4. **More than one zone:** split the world over several processes and hand players between them.
-5. **A client you can see**, probably in the browser. That needs WebSocket or WebTransport next to UDP.
+- **Lag compensation:** judge a hit by what the attacker saw.
+- **Things that span servers:** guilds, private messages, auctions.
+- **Interest by importance:** update a party member or a target more often than a passer-by.
+- **An audit** of everything about tickets and encryption.
+
+## Standing on shoulders
+
+Rampage borrows from those who did this before: delta snapshots from Quake III, login tickets from
+[netcode](https://github.com/mas-bandwidth/netcode), slow motion from EVE Online, and server handoff with one owner per
+character from the many frameworks that split a world over processes.
 
 ## Licence
 
