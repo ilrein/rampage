@@ -1,0 +1,140 @@
+/// The game server's end of one browser: the login, the encryption and the guaranteed messages, none
+/// of which the browser has to know about. The two talk in the plain messages of rampage/wire.blood,
+/// one per WebSocket message, except that mail is just `[MSG_MAIL, lane, body..]`.
+namespace gateway
+
+pub struct Player {
+    character: u64,
+    link: rampage.Link,
+    mail: rampage.Reliable,
+    /// Whether the server has let them in.
+    joined: bool,
+    /// When the server was last heard, or when joining began.
+    heard_ns: u64,
+}
+
+/// Frames for one browser, in the order they go out.
+pub struct Outgoing {
+    /// On its way. `sent` bytes of it are gone.
+    tx: std.bytes.Bytes,
+    sent: u64 = 0,
+    /// Whole frames that must arrive, then snapshots, of which only the newest matter.
+    kept: std.bytes.Bytes,
+    snapshots: std.bytes.Bytes,
+}
+
+/// How long to wait for a silent server.
+priv const SILENCE_NS: u64 = 8_000_000_000
+
+/// Which character a guest plays. Hashed, so that knowing a character id isn't enough to play it.
+pub fn guest_character(guest: [u8]) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_str("rampage guest ")
+    b.push_bytes(guest)
+    std.bytes.load_u64_le(std.crypto.sha256(b), 0)
+}
+
+pub fn Player.new(config: Config, server: std.sys.SocketAddr, character: u64, now_ns: u64) -> Player needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)?
+    let random: [u8; 64] = [0; 64]
+    for i in 0..64u64 { random[i] = fresh[i] }
+    let grant = rampage.Grant.issue(config.key, random, character, config.number, rampage.unix_now() + 60)
+    Player {
+        character,
+        mail: rampage.Reliable.new(grant.session.to_u32()),
+        link: rampage.Link.new(server, move grant, std.bytes.load_u64_le(fresh, 64)),
+        joined: false, heard_ns: now_ns,
+    }
+}
+
+/// Passes on one message from the browser. Whatever makes no sense is ignored.
+pub fn Player.say(mut p: Player, fd: std.os.Fd, d: [u8]) -> bool needs { std.sys.Net } {
+    if !p.joined { return true }
+    match rampage.FromClient.decode(d) {
+        .Some(.Move { .. }) | .Some(.Leave) => p.link.send(fd, d)
+        .Some(.Mail) => {
+            if d.len() < 2 || d[1].to_u64() >= rampage.LANES { return true }
+            // Full means the server has stopped listening, so nothing can be promised any more.
+            return p.mail.queue(d[1].to_u64(), d[2..]) is .Yes | .TooLong
+        }
+        .None => {}
+    }
+    true
+}
+
+/// What has to happen regularly: asking to join, and mail. `false` once the server is gone.
+pub fn Player.tick(mut p: Player, fd: std.os.Fd, now_ns: u64, mut msg: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if now_ns > p.heard_ns + SILENCE_NS { return false }
+    if !p.joined {
+        p.link.knock(fd, now_ns)
+        return true
+    }
+    msg.clear()
+    msg.push_byte(rampage.MSG_MAIL)
+    if p.mail.write(now_ns, 1100, mut msg) != 0 { p.link.send(fd, msg) }
+    true
+}
+
+/// Reads one message from the server into `msg` and queues what the browser should get.
+pub fn Player.hear(
+    mut p: Player, fd: std.os.Fd, now_ns: u64, mut msg: std.bytes.Bytes, mut out: Outgoing, max_backlog: u64, mut stats: Stats,
+) -> Heard needs { std.sys.Net } {
+    if !p.link.receive(fd, mut msg) { return .Nothing }
+    p.heard_ns = now_ns
+    p.joined = true
+    match rampage.FromServer.decode(msg) {
+        .Some(.Welcome { .. }) => push_frame(mut out.kept, BINARY, msg)
+        .Some(.Snapshot { .. }) => {
+            push_frame(mut out.snapshots, BINARY, msg)
+            stats.dropped += out.shed(max_backlog)
+        }
+        .Some(.Mail) => {
+            let _ = p.mail.read(now_ns, msg, 1)
+            while p.mail.next() is .Some(m) {
+                msg.clear()
+                msg.push_byte(rampage.MSG_MAIL)
+                msg.push_byte(m.lane.to_u8())
+                msg.push_bytes(m.body)
+                push_frame(mut out.kept, BINARY, msg)
+            }
+        }
+        .Some(.Bye { .. }) => {
+            push_frame(mut out.kept, BINARY, msg)
+            return .Goodbye
+        }
+        .Some(.Moved { to }) => {
+            // The browser only has to know that everything starts afresh.
+            push_frame(mut out.kept, BINARY, msg)
+            return .Moved { to }
+        }
+        .None => {}
+    }
+    stats.down += 1
+    .Something
+}
+
+@derive(Copy, Eq)
+pub enum Heard { Nothing, Something, Goodbye, Moved { to: std.sys.SocketAddr } }
+
+/// Drops the oldest snapshots until at most `max` bytes wait, and answers how many.
+pub fn Outgoing.shed(mut o: Outgoing, max: u64) -> u64 {
+    let drop: u64 = 0
+    let count: u64 = 0
+    while o.snapshots.len() - drop > max {
+        drop += sent_frame_bytes(o.snapshots, drop)
+        count += 1
+    }
+    o.snapshots.consume(drop)
+    count
+}
+
+/// Starts on what waits once `tx` has gone out. `false` when nothing does.
+pub fn Outgoing.refill(mut o: Outgoing) -> bool {
+    o.tx.clear()
+    o.sent = 0
+    o.tx.push_bytes(o.kept)
+    o.tx.push_bytes(o.snapshots)
+    o.kept.clear()
+    o.snapshots.clear()
+    !o.tx.is_empty()
+}

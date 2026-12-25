@@ -48,13 +48,20 @@ export function stride({ dx, dy }) {
 
 /** Guesses the player's own position from inputs the server hasn't confirmed yet. */
 export class Walker {
-  constructor(tickMs = 50) {
-    this.tickMs = tickMs;
+  constructor() {
+    this.tickMs = 50;
+    /** The side of the world in millimetres, which nobody walks out of. */
+    this.size = 0;
     this.pending = [];
     this.from = this.to = null;
     this.since = 0;
     /** What the last correction moved us by; it fades instead of showing as a jerk. */
     this.slip = { x: 0, y: 0 };
+  }
+
+  within(x, y) {
+    const top = this.size || Infinity;
+    return { x: Math.min(Math.max(x, 0), top), y: Math.min(Math.max(y, 0), top) };
   }
 
   step(seq, input, now) {
@@ -64,7 +71,7 @@ export class Walker {
     if (!this.to) return;
     const [x, y] = stride(input);
     this.from = this.to;
-    this.to = { x: Math.max(this.to.x + x, 0), y: Math.max(this.to.y + y, 0) };
+    this.to = this.within(this.to.x + x, this.to.y + y);
     this.since = now;
     this.slip.x *= 0.8;
     this.slip.y *= 0.8;
@@ -75,8 +82,7 @@ export class Walker {
     let { x, y } = mine;
     for (const p of this.pending) {
       const [sx, sy] = stride(p.input);
-      x = Math.max(x + sx, 0);
-      y = Math.max(y + sy, 0);
+      ({ x, y } = this.within(x + sx, y + sy));
     }
     const off = this.to ? { x: this.to.x - x, y: this.to.y - y } : { x: 0, y: 0 };
     if (!this.to || Math.hypot(off.x, off.y) > FAR) {
