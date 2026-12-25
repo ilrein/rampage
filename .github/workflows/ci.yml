@@ -25,3 +25,4 @@ jobs:
       - run: blood test
       - run: blood test --seeds 50 -k loss
       - run: blood build --release arena.server.main -o /tmp/arena-server
+      - run: blood build --release gateway.main -o /tmp/gateway
