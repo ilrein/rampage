@@ -1,0 +1,329 @@
+// The arena in a browser: reads the keys, asks the server to move, and draws what it answers.
+import { Session } from "./protocol.js";
+import { Trail, Walker } from "./motion.js";
+
+const PLAYER = 1, WOLF = 2, ATTACK = 1;
+const FULL_HP = 100;
+const REACH = 2; // metres, as in examples/arena/game.blood
+const VIEW = 40; // metres the server shows around a player
+
+const $ = (id) => document.getElementById(id);
+const canvas = $("field");
+const g = canvas.getContext("2d");
+
+const trail = new Trail();
+const walker = new Walker();
+const flashes = new Map(); // entity id -> when it was last hurt
+const facing = new Map(); // entity id -> angle
+let me = null;
+let ping = null;
+const sentAt = new Map(); // input number -> when it was sent
+
+// --- The connection ---------------------------------------------------------------------------
+
+let socket = null;
+let retry = 500;
+let opened = 0;
+let timer = 0;
+let timerHz = 0;
+
+const session = new Session(
+  (message) => { if (socket?.readyState === WebSocket.OPEN) socket.send(message); },
+  onSnapshot,
+);
+
+function connect() {
+  const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+  socket = new WebSocket(`${scheme}//${location.host}/ws`);
+  socket.binaryType = "arraybuffer";
+  socket.onopen = () => { retry = 500; opened = performance.now(); };
+  socket.onmessage = (e) => session.receive(e.data, performance.now());
+  socket.onclose = () => {
+    opened = 0;
+    session.phase = "greeting";
+    setTimeout(connect, retry);
+    retry = Math.min(retry * 2, 8000);
+  };
+}
+
+function onSnapshot(snap) {
+  const mine = snap.seen.find((e) => e.id === session.entity);
+  const before = new Map(trail.newest()?.seen.map((e) => [e.id, e]));
+  for (const e of snap.seen) if (before.has(e.id) && e.hp < before.get(e.id).hp) flashes.set(e.id, snap.now);
+  if (mine && me && me.id === mine.id && jumped(me, mine)) toast("You fell, and woke up somewhere else");
+  trail.push(snap);
+  me = mine ?? null;
+  if (mine) walker.correct(mine, snap.lastSeq);
+  if (sentAt.has(snap.lastSeq)) {
+    const took = snap.now - sentAt.get(snap.lastSeq);
+    ping = ping === null ? took : ping + (took - ping) * 0.1;
+    for (const seq of sentAt.keys()) if (seq <= snap.lastSeq) sentAt.delete(seq);
+  }
+}
+
+/** Farther than anyone runs between two snapshots, so they respawned. */
+function jumped(a, b) { return Math.hypot(a.x - b.x, a.y - b.y) > 10_000; }
+
+function step() {
+  const now = performance.now();
+  if (timerHz !== session.tickHz) {
+    clearInterval(timer);
+    timerHz = session.tickHz;
+    timer = setInterval(step, 1000 / timerHz);
+  }
+  const input = readInput();
+  if (socket?.readyState === WebSocket.OPEN) {
+    const seq = session.tick(now, input);
+    if (seq === 1) sentAt.clear(); // joined afresh
+    if (seq !== null) { tapped = false; sentAt.set(seq, now); walker.step(seq, input, now); }
+  }
+  showStatus(now);
+}
+
+// --- Input ------------------------------------------------------------------------------------
+
+const held = new Set();
+const stick = { x: 0, y: 0, finger: null };
+let striking = false;
+let tapped = false; // an attack shorter than a tick still counts
+const KEYS = {
+  KeyW: [0, -1], ArrowUp: [0, -1], KeyS: [0, 1], ArrowDown: [0, 1],
+  KeyA: [-1, 0], ArrowLeft: [-1, 0], KeyD: [1, 0], ArrowRight: [1, 0],
+};
+
+function readInput() {
+  let { x, y } = stick;
+  for (const code of held) if (KEYS[code]) { x += KEYS[code][0]; y += KEYS[code][1]; }
+  const len = Math.max(1, Math.hypot(x, y));
+  const attack = tapped || striking || held.has("Space");
+  return { dx: Math.round(x / len * 127), dy: Math.round(y / len * 127), buttons: attack ? ATTACK : 0 };
+}
+
+addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!KEYS[e.code] && e.code !== "Space") return;
+  e.preventDefault();
+  held.add(e.code);
+  if (e.code === "Space") tapped = true;
+  $("keys").classList.add("done");
+});
+addEventListener("keyup", (e) => held.delete(e.code));
+addEventListener("blur", () => held.clear()); // the keyup may go to another window
+addEventListener("pagehide", () => session.leave());
+
+function moveStick(e) {
+  const r = $("stick").getBoundingClientRect();
+  const x = (e.clientX - r.left - r.width / 2) / (r.width / 2);
+  const y = (e.clientY - r.top - r.height / 2) / (r.height / 2);
+  const len = Math.max(1, Math.hypot(x, y));
+  stick.x = x / len;
+  stick.y = y / len;
+  $("stick").firstElementChild.style.transform = `translate(${stick.x * 44}px, ${stick.y * 44}px)`;
+}
+$("stick").addEventListener("pointerdown", (e) => {
+  stick.finger = e.pointerId;
+  $("stick").setPointerCapture(e.pointerId);
+  moveStick(e);
+});
+$("stick").addEventListener("pointermove", (e) => { if (e.pointerId === stick.finger) moveStick(e); });
+for (const end of ["pointerup", "pointercancel"]) {
+  $("stick").addEventListener(end, () => {
+    stick.x = stick.y = 0;
+    stick.finger = null;
+    $("stick").firstElementChild.style.transform = "";
+  });
+  $("strike").addEventListener(end, () => { striking = false; });
+}
+$("strike").addEventListener("pointerdown", (e) => { striking = tapped = true; $("strike").setPointerCapture(e.pointerId); });
+
+// --- What surrounds the field -----------------------------------------------------------------
+
+let toastTimer = 0;
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("on"), 2500);
+}
+
+const touch = matchMedia("(pointer: coarse)").matches;
+
+function showStatus(now) {
+  const playing = session.phase === "playing" && me !== null;
+  $("cover").hidden = playing;
+  $("vitals").hidden = $("line").hidden = !playing;
+  $("keys").hidden = !playing || touch;
+  $("stick").hidden = $("strike").hidden = !playing || !touch;
+  if (!playing) {
+    $("status").textContent = !opened ? "Can’t reach the gateway. Trying again…"
+      : now - opened > 3000 ? "The game server isn’t answering. Is it running?"
+      : "Joining the arena…";
+    return;
+  }
+  const hp = Math.min(me.hp / FULL_HP, 1);
+  $("health").firstElementChild.style.transform = `scaleX(${hp})`;
+  $("health").classList.toggle("low", hp <= 0.3);
+  $("health").setAttribute("aria-valuenow", me.hp);
+  $("hp").textContent = me.hp;
+  $("place").textContent = `${Math.round(me.x / 1000)} m east, ${Math.round(me.y / 1000)} m south`;
+  const others = trail.newest().seen.length - 1;
+  $("line").textContent = `${others} nearby${ping === null ? "" : ` · ${Math.round(ping)} ms`}`;
+}
+
+// --- Drawing ----------------------------------------------------------------------------------
+
+let scale = 20; // pixels per metre
+let width = 0, height = 0;
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  width = innerWidth;
+  height = innerHeight;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // The corners of the screen are as far as the server shows.
+  scale = Math.hypot(width, height) / 2 / (VIEW - 2);
+}
+addEventListener("resize", resize);
+
+/** The same pseudo-random number in 0..1 for the same cell, every time. */
+function grain(x, y, salt) {
+  let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(salt, 2147483647);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function drawGround(cx, cy) {
+  const x0 = cx - width / 2 / scale, y0 = cy - height / 2 / scale;
+  const x1 = cx + width / 2 / scale, y1 = cy + height / 2 / scale;
+  g.fillStyle = "#23372f";
+  g.fillRect(0, 0, width, height);
+  const TILE = 5;
+  for (let ty = Math.floor(y0 / TILE); ty * TILE < y1; ty++) {
+    for (let tx = Math.floor(x0 / TILE); tx * TILE < x1; tx++) {
+      const px = (tx * TILE - x0) * scale, py = (ty * TILE - y0) * scale;
+      if (tx < 0 || ty < 0) { // beyond the world's edge
+        g.fillStyle = "#14211c";
+        g.fillRect(px, py, TILE * scale + 1, TILE * scale + 1);
+        continue;
+      }
+      if ((tx + ty) % 2) {
+        g.fillStyle = "#263c33";
+        g.fillRect(px, py, TILE * scale + 1, TILE * scale + 1);
+      }
+      const kind = grain(tx, ty, 1);
+      const gx = px + grain(tx, ty, 2) * TILE * scale, gy = py + grain(tx, ty, 3) * TILE * scale;
+      if (kind < 0.35) { // grass
+        g.strokeStyle = "#3f6350";
+        g.lineWidth = Math.max(1, scale * 0.08);
+        g.beginPath();
+        for (const lean of [-0.3, 0, 0.3]) { g.moveTo(gx, gy); g.lineTo(gx + lean * scale, gy - 0.5 * scale); }
+        g.stroke();
+      } else if (kind < 0.42) { // a stone
+        g.fillStyle = "#4a5a52";
+        g.beginPath();
+        g.ellipse(gx, gy, (0.3 + kind) * scale, 0.35 * scale, kind * 40, 0, 7);
+        g.fill();
+      } else if (kind < 0.47) { // flowers
+        g.fillStyle = kind < 0.445 ? "#d9a5b3" : "#d8cf9a";
+        for (let i = 0; i < 3; i++) {
+          g.beginPath();
+          g.arc(gx + (grain(tx, ty, 10 + i) - 0.5) * scale * 1.4, gy + (grain(tx, ty, 20 + i) - 0.5) * scale * 1.4, 0.12 * scale, 0, 7);
+          g.fill();
+        }
+      }
+    }
+  }
+}
+
+function drawEntity(e, x, y, now) {
+  const hurt = now - (flashes.get(e.id) ?? -Infinity) < 120;
+  const mine = e.id === session.entity;
+  g.save();
+  g.translate(x, y);
+  g.scale(scale, scale); // one unit is a metre
+  g.fillStyle = "#0004";
+  g.beginPath();
+  g.ellipse(0, 0.35, 0.75, 0.5, 0, 0, 7);
+  g.fill();
+  g.rotate(facing.get(e.id) ?? 0);
+  if (e.kind === WOLF) {
+    const fur = hurt ? "#fff" : "#8d97a0";
+    g.fillStyle = fur;
+    g.beginPath(); // tail, body, then head
+    g.moveTo(-0.7, -0.12); g.lineTo(-1.35, 0); g.lineTo(-0.7, 0.12);
+    g.fill();
+    g.beginPath();
+    g.ellipse(-0.05, 0, 0.8, 0.38, 0, 0, 7);
+    g.fill();
+    g.fillStyle = hurt ? "#fff" : "#b4bcc2";
+    g.beginPath(); // ears back, snout forward
+    g.moveTo(1.25, 0); g.lineTo(0.75, 0.3); g.lineTo(0.42, 0.38); g.lineTo(0.55, 0);
+    g.lineTo(0.42, -0.38); g.lineTo(0.75, -0.3);
+    g.fill();
+  } else {
+    g.fillStyle = hurt ? "#fff" : mine ? "#f4b942" : e.kind === PLAYER ? "#5fb6d9" : "#c48be0";
+    g.strokeStyle = "#14211c";
+    g.lineWidth = 0.1;
+    g.beginPath(); // shoulders, with a nose that shows which way they face
+    g.arc(0, 0, 0.6, 0.45, Math.PI * 2 - 0.45);
+    g.lineTo(0.95, 0);
+    g.closePath();
+    g.fill();
+    g.stroke();
+  }
+  g.restore();
+  if (e.hp < FULL_HP) {
+    const w = 1.5 * scale, top = y - 1.25 * scale;
+    g.fillStyle = "#0009";
+    g.fillRect(x - w / 2, top, w, 4);
+    g.fillStyle = e.hp <= 30 ? "#e5533d" : "#f1ecd9";
+    g.fillRect(x - w / 2, top, w * e.hp / FULL_HP, 4);
+  }
+}
+
+function drawStrike(x, y, now) {
+  const beat = (now % 300) / 300;
+  g.strokeStyle = `rgba(244, 185, 66, ${0.9 - beat * 0.7})`;
+  g.lineWidth = 3;
+  g.beginPath();
+  g.arc(x, y, (0.8 + (REACH - 0.8) * beat) * scale, 0, 7);
+  g.stroke();
+}
+
+function turn(id, dx, dy) {
+  if (Math.hypot(dx, dy) < 1) return; // under a millimetre is standing still
+  const want = Math.atan2(dy, dx);
+  const from = facing.get(id) ?? want;
+  const gap = Math.atan2(Math.sin(want - from), Math.cos(want - from));
+  facing.set(id, from + gap * 0.25);
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  if (!trail.newest() || !me) return;
+  const now = performance.now();
+  const eye = walker.at(now);
+  const cx = eye.x / 1000, cy = eye.y / 1000;
+  drawGround(cx, cy);
+  const place = (e) => [(e.x / 1000 - cx) * scale + width / 2, (e.y / 1000 - cy) * scale + height / 2];
+  const everyone = trail.at(now, session.tickHz);
+  const shown = new Set();
+  for (const e of everyone.sort((a, b) => a.y - b.y)) {
+    shown.add(e.id);
+    if (e.id === session.entity) continue;
+    turn(e.id, e.vx, e.vy);
+    drawEntity(e, ...place(e), now);
+  }
+  const input = readInput();
+  turn(me.id, input.dx, input.dy);
+  if (input.buttons & ATTACK) drawStrike(width / 2, height / 2, now);
+  drawEntity({ ...me, x: eye.x, y: eye.y }, width / 2, height / 2, now);
+  for (const map of [facing, flashes]) for (const id of map.keys()) if (!shown.has(id) && id !== me.id) map.delete(id);
+}
+
+resize();
+connect();
+step();
+draw();

@@ -79,7 +79,7 @@ pub fn parse_request(head: [u8]) -> Option<Request> {
 pub fn push_response(mut out: std.bytes.Bytes, status: str, mime: str, body: [u8]) {
     out.push_str("HTTP/1.1 $status\r\nContent-Type: $mime\r\nContent-Length: ${body.len()}\r\n")
     out.push_str("Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n")
-    out.push_str("Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'\r\n")
+    out.push_str("Content-Security-Policy: default-src 'self'\r\n")
     out.push_str("Connection: close\r\n\r\n")
     out.push_bytes(body)
 }
