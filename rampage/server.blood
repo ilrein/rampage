@@ -10,6 +10,9 @@ priv const SAVE_EVERY_S: u32 = 30
 priv const WELCOME_EVERY_S: u32 = 2
 /// How many packets tell a departing player where to go.
 priv const TIMES_TOLD: u32 = 10
+/// How long someone who leaves for another server waits for messages that haven't arrived.
+priv const LAST_WORDS_S: u32 = 2
+priv const HURRY_NS: u64 = 150_000_000
 priv const PASS_LASTS_S: u64 = 30
 
 /// The rules of one game. Rampage calls these on one thread, in a fixed order. They can't reach the
@@ -72,7 +75,7 @@ priv struct Waiting {
 }
 
 /// A player on the way to another server.
-priv struct Departing { session: Session, to: Place, pass: Option<Grant> = .None, told: u32 = 0 }
+priv struct Departing { session: Session, to: Place, pass: Option<Grant> = .None, told: u32 = 0, waited: u32 = 0 }
 
 priv struct Session {
     id: u64,
@@ -255,6 +258,13 @@ priv fn Server.log_in<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.So
         s.welcome(fd, i)
         return true
     }
+    if (s.departing.find_index { d => d.session.id == t.session }) is .Some(i) {
+        // Gone again before they heard our Welcome. Without it they'd ignore the messages we still have for them.
+        if s.departing[i].session.entity == 0 { return true }
+        encode_welcome(s.departing[i].session.entity, s.pace, s.world.size, mut s.msg)
+        s.departing[i].session.post(fd, s.msg, mut s.tx)
+        return true
+    }
     if (s.waiting.any { w => w.session.id == t.session }) { return true }
     if !s.spent.spend(t, unix_s) { return false }
     let session = Session.new(keys, addr, t.character, t.name)
@@ -302,7 +312,7 @@ priv fn Server.welcome<G>(mut s: Server<G>, fd: std.os.Fd, i: u64) needs { std.s
 
 /// A packet that claims to belong to session `id`. Answers `false` if it doesn't.
 priv fn Server.sealed<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.SocketAddr, id: u64, now_ns: u64) -> bool needs { std.sys.Net } {
-    let .Some(i) = s.by_id.lookup(id) else { return false }
+    let .Some(i) = s.by_id.lookup(id) else { return s.last_word(id, now_ns) }
     if s.sessions[i].packets >= s.config.max_packets { return false }
     let .Some(opened) = s.sessions[i].opener.open(s.rx, mut s.plain) else { return false }
     // The seal proves who sent it, so a phone that changed networks simply goes on from there.
@@ -325,6 +335,14 @@ priv fn Server.sealed<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.So
         .Some(.Leave) => s.end(fd, i, .Left)
         .None => return false
     }
+    true
+}
+
+/// A packet from someone on their way out. All we still want to know is which messages arrived.
+priv fn Server.last_word<G>(mut s: Server<G>, id: u64, now_ns: u64) -> bool {
+    let .Some(i) = (s.departing.find_index { d => d.session.id == id }) else { return false }
+    if s.departing[i].session.opener.open(s.rx, mut s.plain) is .None { return false }
+    if s.plain.len() > 0 && s.plain.byte(0) == MSG_MAIL { return s.departing[i].session.mail.read(now_ns, s.plain, 1) }
     true
 }
 
@@ -379,9 +397,12 @@ priv fn Server.take_session<G: Game>(mut s: Server<G>, i: u64) -> Option<Session
 
 /// Hands the player who controls `entity` to the server at `to`. They leave this world now. Once `data`
 /// is stored as their character, they are told where to go, so they never arrive before their belongings.
+/// First they get every message they were still owed.
 /// Answers `false` if no player controls `entity`.
 pub fn Server.redirect<G: Game>(mut s: Server<G>, entity: u32, to: Place, move data: Vec<u8>) -> bool {
     let .Some(i) = s.by_entity.lookup(entity) else { return false }
+    // What the game has told them since the last tick still goes with them.
+    for m in s.world.mail { if m.to == entity { let _ = s.sessions[i].mail.queue(m.lane, m.bytes) } }
     let .Some(session) = s.take_session(i) else { return false }
     s.books.leave(session.character, move data)
     s.departing.push(Departing { session: move session, to })
@@ -389,8 +410,18 @@ pub fn Server.redirect<G: Game>(mut s: Server<G>, entity: u32, to: Place, move d
 }
 
 /// Tells those whose character is stored where to go. We say it on several ticks, as packets get lost.
-priv fn Server.see_off<G>(mut s: Server<G>, fd: std.os.Fd) needs { std.sys.Net, std.sys.Random } {
+priv fn Server.see_off<G>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs { std.sys.Net, std.sys.Random } {
+    let patience = LAST_WORDS_S * s.config.tick_hz.to_u32()
     for d in mut s.departing {
+        // Their next server knows nothing of these messages, so this is the last chance to deliver them.
+        if d.session.mail.waiting() > 0 && d.waited < patience {
+            d.waited += 1
+            d.session.mail.hurry(now_ns, HURRY_NS)
+            s.msg.clear()
+            s.msg.push_byte(MSG_MAIL)
+            if d.session.mail.write(now_ns, MAIL_BUDGET, mut s.msg) > 0 { d.session.post(fd, s.msg, mut s.tx) }
+            continue
+        }
         if s.books.is_known(d.session.character) { continue }
         if d.pass is .None {
             // Without random bytes there's no ticket. Try again next tick.
@@ -529,7 +560,7 @@ pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs 
     }
     s.save_some()
     s.books.tick(now_ns)
-    s.see_off(fd)
+    s.see_off(fd, now_ns)
 
     let world: view World = s.world
     let view_mm = s.config.view

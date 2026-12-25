@@ -4,7 +4,7 @@ namespace rampage
 pub const MAX_NAME: u64 = 20
 
 /// Up to 20 printable ASCII characters. Fixed in size, so it can travel in a ticket.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub struct Name {
     priv letters: [u8; 20] = [0; 20],
     priv len: u8 = 0,

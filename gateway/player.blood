@@ -33,8 +33,8 @@ pub fn guest_character(guest: [u8]) -> u64 {
     std.bytes.load_u64_le(std.crypto.sha256(b), 0)
 }
 
-/// What others see. The space keeps it apart from names in accounts, which can't have one.
-priv fn guest_name(character: u64) -> rampage.Name { rampage.Name.of(std.bytes.of_str("Guest ${character % 100_000}")) }
+/// What others see. The dot keeps it apart from names in accounts, which can't have one.
+priv fn guest_name(character: u64) -> rampage.Name { rampage.Name.of(std.bytes.of_str("Guest.${character % 100_000}")) }
 
 pub fn Player.new(config: Config, server: std.sys.SocketAddr, character: u64, now_ns: u64) -> Player needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
     let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)?

@@ -1,0 +1,182 @@
+/// What game servers and the hall say to each other. Items are packed one after the other into guaranteed
+/// messages, so nothing here can get lost or change places while a connection lasts.
+namespace social
+
+/// Between the server and the player: a `Line`, as `[kind, name length, name.., text..]`.
+pub const LANE_SOCIAL: u64 = 2
+
+/// `name` whispers to you.
+pub const WHISPER: u8 = 1
+/// What you whispered to `name` has been passed on.
+pub const WHISPERED: u8 = 2
+/// `name` says something to your guild.
+pub const GUILD: u8 = 3
+/// The server tells you something; there is no name.
+pub const NOTICE: u8 = 4
+/// `name` is the guild you are in from now on, or empty for none.
+pub const BADGE: u8 = 5
+
+/// The longest line a player may type, in bytes.
+pub const LONGEST: u64 = 400
+/// The longest text in any `Line`.
+priv const MAX_TEXT: u64 = 800
+/// Items stay together in a message, so none may be longer than one.
+priv const MAX_ITEM: u64 = 900
+
+@derive(Eq)
+pub struct Line { kind: u8, name: rampage.Name, text: Vec<u8> }
+
+/// From a game server to the hall.
+@derive(Eq)
+pub enum Ask {
+    /// `who` plays here now. `stamp` is higher for every later stay, on whichever server.
+    /// `new` says that they only just came, rather than that the connection did.
+    Here { who: u64, stamp: u64, new: bool, name: rampage.Name },
+    /// `who` left; that stay is over.
+    Gone { who: u64, stamp: u64 },
+    /// `who` typed `text`, a command.
+    Typed { who: u64, text: Vec<u8> },
+    /// `line` came here for `who`, but they had just left.
+    Missed { who: u64, line: Line },
+}
+
+/// From the hall to a game server.
+@derive(Eq)
+pub enum Tell {
+    To { who: u64, line: Line },
+    /// For everyone here who is in `guild`.
+    ToGuild { guild: u64, line: Line },
+    /// `who` is in `guild`, called `title`; 0 for none.
+    Badge { who: u64, guild: u64, title: rampage.Name },
+    /// Nothing more comes here for `who`'s stay `stamp`. Return only what came before this.
+    Farewell { who: u64, stamp: u64 },
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: [u8]) {
+    let n = std.num.min(text.len(), MAX_TEXT)
+    out.push_u16_le(n.to_u16())
+    out.push_bytes(text[..n])
+}
+
+priv fn read_text(d: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
+    if d.len() < at + 2 { return .None }
+    let n = std.bytes.load_u16_le(d, at).to_u64()
+    if n > MAX_TEXT || d.len() - at - 2 < n { return .None }
+    .Some((d[at + 2..at + 2 + n].to_vec(), at + 2 + n))
+}
+
+priv fn Line.push(l: Line, mut out: std.bytes.Bytes) {
+    out.push_byte(l.kind)
+    l.name.push(mut out)
+    push_text(mut out, l.text)
+}
+
+priv fn Line.read(d: [u8], at: u64) -> Option<(Line, u64)> {
+    if at >= d.len() { return .None }
+    let .Some((name, text_at)) = rampage.Name.read(d, at + 1) else { return .None }
+    let .Some((text, end)) = read_text(d, text_at) else { return .None }
+    .Some((Line { kind: d[at], name, text }, end))
+}
+
+/// The form a player gets it in.
+pub fn Line.for_player(l: Line) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(l.kind)
+    l.name.push(mut b)
+    b.push_bytes(l.text)
+    b.into_vec()
+}
+
+pub fn Ask.push(a: Ask, mut out: std.bytes.Bytes) {
+    match a {
+        .Here { who, stamp, new, name } => { out.push_byte(1); out.push_u64_le(who); out.push_u64_le(stamp); out.push_byte(if new { 1 } else { 0 }); name.push(mut out) }
+        .Gone { who, stamp } => { out.push_byte(2); out.push_u64_le(who); out.push_u64_le(stamp) }
+        .Typed { who, text } => { out.push_byte(3); out.push_u64_le(who); push_text(mut out, text) }
+        .Missed { who, line } => { out.push_byte(4); out.push_u64_le(who); line.push(mut out) }
+    }
+}
+
+/// Reads the item at `d[at]`, and answers where it ends.
+pub fn Ask.read(d: [u8], at: u64) -> Option<(Ask, u64)> {
+    if d.len() < at + 9 { return .None }
+    let who = std.bytes.load_u64_le(d, at + 1)
+    let rest = at + 9
+    match d[at] {
+        1 => {
+            if d.len() < rest + 9 { return .None }
+            let .Some((name, end)) = rampage.Name.read(d, rest + 9) else { return .None }
+            .Some((.Here { who, stamp: std.bytes.load_u64_le(d, rest), new: d[rest + 8] == 1, name }, end))
+        }
+        2 => if d.len() < rest + 8 { .None } else { .Some((.Gone { who, stamp: std.bytes.load_u64_le(d, rest) }, rest + 8)) }
+        3 => {
+            let .Some((text, end)) = read_text(d, rest) else { return .None }
+            .Some((.Typed { who, text }, end))
+        }
+        4 => {
+            let .Some((line, end)) = Line.read(d, rest) else { return .None }
+            .Some((.Missed { who, line }, end))
+        }
+        _ => .None
+    }
+}
+
+pub fn Tell.push(t: Tell, mut out: std.bytes.Bytes) {
+    match t {
+        .To { who, line } => { out.push_byte(1); out.push_u64_le(who); line.push(mut out) }
+        .ToGuild { guild, line } => { out.push_byte(2); out.push_u64_le(guild); line.push(mut out) }
+        .Badge { who, guild, title } => { out.push_byte(3); out.push_u64_le(who); out.push_u64_le(guild); title.push(mut out) }
+        .Farewell { who, stamp } => { out.push_byte(4); out.push_u64_le(who); out.push_u64_le(stamp) }
+    }
+}
+
+pub fn Tell.read(d: [u8], at: u64) -> Option<(Tell, u64)> {
+    if d.len() < at + 9 { return .None }
+    let id = std.bytes.load_u64_le(d, at + 1)
+    let rest = at + 9
+    match d[at] {
+        1 => {
+            let .Some((line, end)) = Line.read(d, rest) else { return .None }
+            .Some((.To { who: id, line }, end))
+        }
+        2 => {
+            let .Some((line, end)) = Line.read(d, rest) else { return .None }
+            .Some((.ToGuild { guild: id, line }, end))
+        }
+        3 => {
+            if d.len() < rest + 8 { return .None }
+            let .Some((title, end)) = rampage.Name.read(d, rest + 8) else { return .None }
+            .Some((.Badge { who: id, guild: std.bytes.load_u64_le(d, rest), title }, end))
+        }
+        4 => if d.len() < rest + 8 { .None } else { .Some((.Farewell { who: id, stamp: std.bytes.load_u64_le(d, rest) }, rest + 8)) }
+        _ => .None
+    }
+}
+
+/// Packs items into as few messages as possible, in order.
+pub struct Pack {
+    /// Full messages, ready to send.
+    ready: Vec<Vec<u8>>,
+    priv open: std.bytes.Bytes,
+    priv item: std.bytes.Bytes,
+}
+
+pub fn Pack.new() -> Pack { Pack { ready: [], open: std.bytes.Bytes.new(), item: std.bytes.Bytes.new() } }
+
+pub fn Pack.ask(mut p: Pack, a: Ask) { p.item.clear(); a.push(mut p.item); p.add() }
+pub fn Pack.tell(mut p: Pack, t: Tell) { p.item.clear(); t.push(mut p.item); p.add() }
+
+priv fn Pack.add(mut p: Pack) {
+    if p.open.len() + p.item.len() > MAX_ITEM { p.close() }
+    p.open.push_bytes(p.item)
+}
+
+priv fn Pack.close(mut p: Pack) {
+    if p.open.len() > 0 { p.ready.push(p.open.view_of().to_vec()) }
+    p.open.clear()
+}
+
+/// Everything packed so far.
+pub fn Pack.take(mut p: Pack) -> Vec<Vec<u8>> {
+    p.close()
+    std.mem.take(mut p.ready)
+}

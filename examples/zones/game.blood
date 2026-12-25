@@ -100,6 +100,6 @@ pub fn visit(addr: std.sys.SocketAddr, zone: u32, character: u64) -> rampage.Cli
     let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)?
     let random: [u8; 64] = [0; 64]
     for i in 0..64u64 { random[i] = fresh[i] }
-    let grant = rampage.Grant.issue(TEST_KEY, random, character, rampage.Name.of(std.bytes.of_str("Walker $character")), zone, rampage.unix_now() + 60)
+    let grant = rampage.Grant.issue(TEST_KEY, random, character, rampage.Name.of(std.bytes.of_str("Walker.$character")), zone, rampage.unix_now() + 60)
     rampage.Client.new(addr, move grant, std.bytes.load_u64_le(fresh, 64))
 }

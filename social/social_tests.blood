@@ -1,0 +1,386 @@
+/// The guild rules by themselves, and then the whole thing: two game servers, the hall and players who
+/// keep crossing between them, on a simulated network that loses packets.
+namespace social.tests
+
+priv const KEY: [u8; 32] = [7; 32]
+priv const TICK_NS: u64 = 50_000_000
+priv const NOW_S: u64 = 1_800_000_000
+
+priv fn called(name: str) -> rampage.Name { rampage.Name.of(std.bytes.of_str(name)) }
+
+priv fn words(text: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(text)
+    b.to_str() ?? "not text"
+}
+
+priv fn text_of(l: social.Line) -> str {
+    let from = if l.name.is_empty() { "" } else { "${l.name.text()}: " }
+    "$from${words(l.text)}"
+}
+
+/// A hall where Ann (1) and Bob (2) are on server 1 and Cat (3) is on server 2.
+priv fn three() -> social.Hall {
+    let h = social.Hall.new()
+    h.hear(1, .Here { who: 1, stamp: 1, new: true, name: called("Ann") })
+    h.hear(1, .Here { who: 2, stamp: 1, new: true, name: called("Bob") })
+    h.hear(2, .Here { who: 3, stamp: 1, new: true, name: called("Cat") })
+    h.out.clear()
+    h
+}
+
+/// Has `who` type `text`, stores what changed, and answers all that was said: "2>3 text" for person 3 on
+/// server 2, "2>g1 text" for guild 1.
+priv fn says(mut h: social.Hall, zone: u32, who: u64, text: str) -> str {
+    h.hear(zone, .Typed { who, text: std.bytes.of_str(text) })
+    while h.take_writes() is .Some((ticket, _)) { h.stored(ticket) }
+    heard(mut h)
+}
+
+priv fn heard(mut h: social.Hall) -> str {
+    let lines: Vec<str> = []
+    for o in std.mem.take(mut h.out) {
+        match o.tell {
+            .To { who, line } => lines.push("${o.zone}>$who ${text_of(line)}")
+            .ToGuild { guild, line } => lines.push("${o.zone}>g$guild ${text_of(line)}")
+            _ => {}
+        }
+    }
+    std.text.join(lines, "|")
+}
+
+test "whispers reach the other server, and the sender sees what they said" {
+    let h = three()
+    assert says(mut h, 1, 1, "/w cat  hi there ") == "2>3 Ann: hi there|1>1 Cat: hi there"
+    assert says(mut h, 1, 1, "/w Dan hi") == "1>1 Nobody called Dan is online."
+    // Someone who isn't online can't say anything.
+    assert says(mut h, 2, 9, "/w cat hi") == ""
+}
+
+test "a guild is founded, grows, talks and gets a new leader" {
+    let h = three()
+    assert says(mut h, 1, 1, "/guild create Night Owls") == "1>1 You founded Night Owls. Invite people with /guild invite NAME."
+    assert says(mut h, 1, 2, "/guild create night owls") == "1>2 There is a guild called night owls already."
+    let _ = says(mut h, 1, 1, "/guild invite Cat")
+    assert says(mut h, 2, 3, "/guild accept") == "1>g1 Cat joined the guild.|2>g1 Cat joined the guild."
+    assert says(mut h, 2, 3, "/g hoot") == "1>g1 Cat: hoot|2>g1 Cat: hoot"
+    assert says(mut h, 2, 3, "/guild invite Bob") == "2>3 Only officers and the leader can invite."
+    assert says(mut h, 2, 3, "/guild kick Ann") == "2>3 You can only remove people of a lower rank."
+    assert says(mut h, 1, 1, "/guild leave") == "1>1 Name a new leader first, with /guild lead NAME."
+    let _ = says(mut h, 1, 1, "/guild lead cat")
+    assert says(mut h, 2, 3, "/guild list") == "2>3 Night Owls: Cat (leader); Ann (officer)."
+    assert says(mut h, 2, 3, "/guild kick Ann") == "1>1 Cat removed you from the guild.|2>g1 Cat removed Ann from the guild."
+    assert says(mut h, 1, 1, "/g hello?") == "1>1 You aren't in a guild."
+    assert says(mut h, 2, 3, "/guild leave") == "2>3 You were the last one, so the guild is no more."
+    // Its name is free again.
+    assert says(mut h, 1, 2, "/guild create NIGHT OWLS") == "1>2 You founded NIGHT OWLS. Invite people with /guild invite NAME."
+}
+
+test "a guild is announced only once it is stored" {
+    let h = three()
+    h.hear(1, .Typed { who: 1, text: std.bytes.of_str("/guild create Owls") })
+    assert h.out.len() == 0
+    // Other talk doesn't wait for the database.
+    h.hear(1, .Typed { who: 2, text: std.bytes.of_str("/w ann hm") })
+    assert heard(mut h) == "1>1 Bob: hm|1>2 Ann: hm"
+    let .Some((ticket, _)) = h.take_writes() else { assert false; return }
+    // Ann walks to server 2 meanwhile, and hears it there.
+    h.hear(2, .Here { who: 1, stamp: 2, new: true, name: called("Ann") })
+    h.out.clear()
+    h.stored(ticket)
+    assert heard(mut h) == "2>1 You founded Owls. Invite people with /guild invite NAME."
+}
+
+test "nobody hears twice or misses anything between two servers" {
+    let h = three()
+    h.hear(1, .Gone { who: 1, stamp: 1 })
+    assert says(mut h, 2, 3, "/w ann one") == "2>3 Ann: one"
+    // Server 1 had this on its way to Ann when she left.
+    h.hear(1, .Missed { who: 1, line: social.Line { kind: social.WHISPER, name: called("Bob"), text: std.bytes.of_str("two") } })
+    h.hear(2, .Here { who: 1, stamp: 2, new: true, name: called("Ann") })
+    assert heard(mut h) == "2>1 Cat: one|2>1 Bob: two"
+    // Late news from server 1 changes nothing.
+    h.hear(1, .Gone { who: 1, stamp: 1 })
+    h.hear(1, .Here { who: 1, stamp: 1, new: false, name: called("Ann") })
+    assert says(mut h, 2, 3, "/w ann three") == "2>1 Cat: three|2>3 Ann: three"
+}
+
+test "whoever stays between servers too long is offline" {
+    let h = three()
+    h.tick(1_000_000_000)
+    h.hear(1, .Gone { who: 1, stamp: 1 })
+    h.tick(20_000_000_000)
+    assert says(mut h, 2, 3, "/w ann hi") == "2>3 Nobody called ann is online."
+    h.zone_lost(1)
+    assert h.online() == 1
+}
+
+test "guilds are the same after a restart" {
+    let h = three()
+    let all: Vec<social.Write> = []
+    for (zone, who, text) in [(1u32, 1u64, "/guild create Owls"), (1, 1, "/guild invite cat"), (2, 3, "/guild accept"), (1, 1, "/guild promote cat"), (1, 2, "/guild create Bats"), (1, 2, "/guild leave")] {
+        h.hear(zone, .Typed { who, text: std.bytes.of_str(text) })
+        while h.take_writes() is .Some((_, writes)) { for w in writes { all.push(w) } }
+    }
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        social.create_tables()?
+        social.store_all(all)?
+        // The hall may have died before it knew that they were stored.
+        social.store_all(all)?
+        let again = social.load()?
+        for who in 1u64..4 { assert again.member(who) == h.member(who) }
+        assert again.member(3) == .Some(social.Member { guild: 1, name: called("Cat"), rank: social.OFFICER })
+        again.hear(1, .Here { who: 2, stamp: 1, new: false, name: called("Bob") })
+        let _ = says(mut again, 1, 2, "/guild create Bats")
+        let .Some(m) = again.member(2) else { assert false; return }
+        assert m.guild == 2
+    }
+}
+
+/// The world of the game servers: people stand around.
+@derive(Copy)
+struct Room {}
+
+impl rampage.Game for Room {
+    fn join(mut _g: Self, _w: rampage.World, _character: u64, _saved: Option<Vec<u8>>) -> rampage.Entity { rampage.Entity {} }
+    fn save(_g: Self, _e: rampage.Entity) -> Vec<u8> { [] }
+    fn message(mut _g: Self, mut _w: rampage.World, _from: u32, _lane: u64, _bytes: [u8]) {}
+    fn tick(mut _g: Self, mut _w: rampage.World) {}
+}
+
+/// The database that all game servers share.
+struct Shelf { versions: Map<u64, u64> }
+
+fn Shelf.serve<G: rampage.Game>(mut db: Shelf, mut s: rampage.Server<G>, fd: std.os.Fd) needs { std.sys.Net } {
+    for w in std.mem.take(mut s.books.work) {
+        match w {
+            .Load { character } => {
+                let version = db.versions.lookup(character) ?? 0
+                s.loaded(fd, character, version, if version == 0 { .None } else { .Some([]) })
+            }
+            .Save { ticket, records } => {
+                if (records.all { r => r.version == (db.versions.lookup(r.character) ?? 0) + 1 }) {
+                    for r in records { db.versions.insert(r.character, r.version) }
+                    s.saved(fd, ticket)
+                } else {
+                    s.stale(fd, ticket)
+                }
+            }
+        }
+    }
+}
+
+fn turn<G: rampage.Game>(mut s: rampage.Server<G>, mut db: Shelf, fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    s.receive(fd, now, NOW_S + now / 1_000_000_000)
+    db.serve(mut s, fd)
+    s.tick(fd, now)
+    db.serve(mut s, fd)
+}
+
+fn open_socket() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+fn player(addr: std.sys.SocketAddr, zone: u32, who: u64) -> rampage.Client needs { std.sys.Random } fails { std.os.Errno } {
+    let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)?
+    let random: [u8; 64] = [0; 64]
+    for i in 0..64u64 { random[i] = fresh[i] }
+    let grant = rampage.Grant.issue(KEY, random, who, called("P$who"), zone, NOW_S + 60)
+    rampage.Client.new(addr, move grant, std.bytes.load_u64_le(fresh, 64))
+}
+
+/// Where a player is, if anywhere.
+fn entity_of(s: rampage.Server<Room>, who: u64) -> Option<u32> {
+    for e in s.world.entities { if e.character == who { return .Some(e.id) } }
+    .None
+}
+
+/// Notes which whispers a player got, and answers what else they heard.
+fn read_mail(mut c: rampage.Client, mut got: Vec<str>) -> u64 {
+    let notices: u64 = 0
+    while c.mail.next() is .Some(m) {
+        assert m.lane == social.LANE_SOCIAL
+        let kind = m.body[0]
+        let from = 2 + m.body[1].to_u64()
+        let text = words(m.body[from..])
+        if kind == social.WHISPER || kind == social.GUILD { got.push(text) } else if kind == social.NOTICE { notices += 1 }
+    }
+    notices
+}
+
+test "every whisper and guild line arrives once while players keep crossing, through packet loss" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live, std.tasks.Tasks.Deterministic,
+    } {
+        std.sim.TapeCtrl.seed(seed)
+        let fd1 = open_socket()?
+        defer std.sys.Net.close_quiet(move fd1)
+        let fd2 = open_socket()?
+        defer std.sys.Net.close_quiet(move fd2)
+        let hall_fd = open_socket()?
+        defer std.sys.Net.close_quiet(move hall_fd)
+        let line1 = open_socket()?
+        defer std.sys.Net.close_quiet(move line1)
+        let line2 = open_socket()?
+        defer std.sys.Net.close_quiet(move line2)
+        let sock_a = open_socket()?
+        defer std.sys.Net.close_quiet(move sock_a)
+        let sock_b = open_socket()?
+        defer std.sys.Net.close_quiet(move sock_b)
+        let at1 = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd1)?)
+        let at2 = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd2)?)
+        let at_hall = std.sys.SocketAddr.localhost(std.sys.Net.local_port(hall_fd)?)
+        let one = rampage.Server.new(Room {}, KEY, 1, rampage.Config {})?
+        let two = rampage.Server.new(Room {}, KEY, 2, rampage.Config {})?
+        let hall = rampage.Server.new(social.Desk.new(social.Hall.new()), KEY, social.HALL, social.config())?
+        let db = Shelf { versions: Map.new() }
+        let desk_db = Shelf { versions: Map.new() }
+        let front1 = social.Front.new(at_hall, KEY, 1)
+        let front2 = social.Front.new(at_hall, KEY, 2)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 5, max_jitter_ns: 60_000_000 })
+        let a = player(at1, 1, 1)?
+        let b = player(at2, 2, 2)?
+        let got_a: Vec<str> = []
+        let got_b: Vec<str> = []
+        let sent_a: Vec<str> = []
+        let sent_b: Vec<str> = []
+        let stored: Vec<social.Write> = []
+        let crossings: u64 = 0
+        let dice = seed
+        for tick in 1u64..1600 {
+            std.sim.ClockCtrl.advance(TICK_NS)
+            let now = std.sim.ClockCtrl.peek_ns()
+            a.update(sock_a, now, rampage.Input {})
+            b.update(sock_b, now, rampage.Input {})
+            let _ = read_mail(mut a, mut got_a)
+            let _ = read_mail(mut b, mut got_b)
+            if a.phase == .Over { if a.follow(tick) is .Some(next) { a = move next } else { assert false } }
+            if b.phase == .Over { if b.follow(tick) is .Some(next) { b = move next } else { assert false } }
+
+            turn(mut one, mut db, fd1, now)
+            turn(mut two, mut db, fd2, now)
+            let typed1: Vec<(u64, Vec<u8>)> = []
+            let typed2: Vec<(u64, Vec<u8>)> = []
+            // The hall and the guild need a moment. At the end everything gets time to arrive.
+            for who in 1u64..3 {
+                let speak: Option<str> = if tick == 200 && who == 1 {
+                    .Some("/guild create Owls")
+                } else if tick == 300 && who == 1 {
+                    .Some("/guild invite p2")
+                } else if tick == 400 && who == 2 {
+                    .Some("/guild accept")
+                } else if tick > 500 && tick < 1200 && tick % 12 == 0 {
+                    .Some(if tick % 24 == 0 { "/g $who.$tick" } else { "/w p${3 - who} $who.$tick" })
+                } else {
+                    .None
+                }
+                let .Some(text) = speak else { continue }
+                if entity_of(one, who) is .Some(_) { typed1.push((who, std.bytes.of_str(text))) }
+                else if entity_of(two, who) is .Some(_) { typed2.push((who, std.bytes.of_str(text))) }
+                else { continue }
+                if tick < 500 { continue }
+                if who == 1 || tick % 24 == 0 { sent_a.push("$who.$tick") }
+                if who == 2 || tick % 24 == 0 { sent_b.push("$who.$tick") }
+            }
+            front1.turn(mut one, line1, now, NOW_S + now / 1_000_000_000, move typed1)
+            front2.turn(mut two, line2, now, NOW_S + now / 1_000_000_000, move typed2)
+            // Someone crosses right after others wrote to them.
+            dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            if tick > 450 && tick < 1200 && (dice >> 40) % 60 == 0 {
+                let who = 1 + (dice >> 50) % 2
+                if entity_of(one, who) is .Some(e) {
+                    assert one.redirect(e, rampage.Place { addr: at2, number: 2 }, [])
+                    crossings += 1
+                } else if entity_of(two, who) is .Some(e) {
+                    assert two.redirect(e, rampage.Place { addr: at1, number: 1 }, [])
+                    crossings += 1
+                }
+            }
+            turn(mut hall, mut desk_db, hall_fd, now)
+            hall.game.hall.tick(now)
+            if hall.game.hall.take_writes() is .Some((ticket, writes)) {
+                for w in writes { stored.push(w) }
+                hall.game.hall.stored(ticket)
+            }
+            social.send_all(mut hall)
+            if tick == 450 {
+                let .Some(m) = hall.game.hall.member(2) else { assert false; return }
+                assert m.guild == 1
+            }
+        }
+        assert crossings > 0
+        // `sent_a` is what 1 said, so who hears it is 2, except for the guild, which hears itself too.
+        got_a.sort_by { (x: str, y: str) -> Ordering => x.cmp(y) }
+        got_b.sort_by { (x: str, y: str) -> Ordering => x.cmp(y) }
+        sent_a.sort_by { (x: str, y: str) -> Ordering => x.cmp(y) }
+        sent_b.sort_by { (x: str, y: str) -> Ordering => x.cmp(y) }
+        assert got_b == sent_a
+        assert got_a == sent_b
+    }
+}
+
+fn listen(mut c: rampage.Client, sock: std.os.Fd, now: u64) -> str needs { std.sys.Net } {
+    c.update(sock, now, rampage.Input {})
+    let all: Vec<str> = []
+    while c.mail.next() is .Some(m) {
+        if m.body[0] == social.NOTICE { all.push(words(m.body[2..])) }
+        if m.body[0] == social.GUILD { all.push("guild: ${words(m.body[2 + m.body[1].to_u64()..])}") }
+    }
+    std.text.join(all, "|")
+}
+
+test "the game goes on without the hall, and finds it again after a crash" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live, std.tasks.Tasks.Deterministic,
+    } {
+        let fd = open_socket()?
+        defer std.sys.Net.close_quiet(move fd)
+        let hall_fd = open_socket()?
+        defer std.sys.Net.close_quiet(move hall_fd)
+        let line = open_socket()?
+        defer std.sys.Net.close_quiet(move line)
+        let sock = open_socket()?
+        defer std.sys.Net.close_quiet(move sock)
+        let s = rampage.Server.new(Room {}, KEY, 1, rampage.Config {})?
+        let front = social.Front.new(std.sys.SocketAddr.localhost(std.sys.Net.local_port(hall_fd)?), KEY, 1)
+        let hall = rampage.Server.new(social.Desk.new(social.Hall.new()), KEY, social.HALL, social.config())?
+        let db = Shelf { versions: Map.new() }
+        let desk_db = Shelf { versions: Map.new() }
+        let c = player(std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?), 1, 1)?
+        let stored: Vec<social.Write> = []
+        let heard_all = ""
+        for tick in 1u64..900 {
+            std.sim.ClockCtrl.advance(TICK_NS)
+            let now = std.sim.ClockCtrl.peek_ns()
+            let unix_s = NOW_S + now / 1_000_000_000
+            let some = listen(mut c, sock, now)
+            if some != "" { heard_all = "$heard_all$some\n" }
+            turn(mut s, mut db, fd, now)
+            let typed: Vec<(u64, Vec<u8>)> = []
+            if tick == 100 { typed.push((1, std.bytes.of_str("/guild create Owls"))) }
+            if tick == 500 || tick == 800 { typed.push((1, std.bytes.of_str("/g hello"))) }
+            front.turn(mut s, line, now, unix_s, move typed)
+            // The hall dies at 200 without a word, and comes back at 600 with what it stored.
+            if tick >= 200 && tick < 600 { continue }
+            if tick == 600 {
+                let again = social.Hall.new()
+                for w in stored { again.restore(w) }
+                hall = rampage.Server.new(social.Desk.new(move again), KEY, social.HALL, social.config())?
+                desk_db = Shelf { versions: Map.new() }
+            }
+            turn(mut hall, mut desk_db, hall_fd, now)
+            hall.game.hall.tick(now)
+            if hall.game.hall.take_writes() is .Some((ticket, writes)) {
+                for w in writes { stored.push(w) }
+                hall.game.hall.stored(ticket)
+            }
+            social.send_all(mut hall)
+        }
+        assert front.is_up()
+        assert front.guild_of(1) == called("Owls")
+        assert heard_all == "You founded Owls. Invite people with /guild invite NAME.\nGuilds and whispers are out of reach right now.\nguild: hello\n"
+    }
+}

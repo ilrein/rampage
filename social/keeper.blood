@@ -1,0 +1,96 @@
+/// Stores the guilds, on a task of its own, so the hall never waits for the database.
+namespace social
+
+pub enum Kept {
+    Stored { ticket: u64 },
+    /// It didn't work, and we will try again.
+    Trouble { why: str },
+}
+
+priv struct Job { ticket: u64, writes: Vec<Write> }
+
+/// The hall calls `keep` and `kept`, which never wait. One other task calls `run`.
+pub struct Keeper {
+    priv jobs: std.sync.Channel<Job>,
+    priv done: std.sync.Channel<Kept>,
+}
+
+pub fn Keeper.new() -> Keeper {
+    Keeper { jobs: std.sync.Channel.unbounded<Job>(), done: std.sync.Channel.unbounded<Kept>() }
+}
+
+/// Stores `writes` as one transaction, after everything handed in before.
+pub fn Keeper.keep(k: Keeper, ticket: u64, move writes: Vec<Write>) { let _ = k.jobs.try_send(Job { ticket, writes: move writes }) }
+
+/// What became of the batches since the last call, one at a time.
+pub fn Keeper.kept(k: Keeper) -> Option<Kept> { k.done.try_recv().ok() }
+
+/// Takes no more work. `run` returns once everything is stored, or at the first failure after this.
+pub fn Keeper.close(k: Keeper) { k.jobs.close() }
+
+pub fn Keeper.release(move k: Keeper) {
+    let Keeper { jobs, done } = move k
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+/// Does the work. While the database is out of reach it tries again every second, because a later batch
+/// must never overtake an earlier one. Answers whether everything was stored.
+pub fn Keeper.run(k: Keeper) -> bool needs { sql.Db, std.sys.Clock } {
+    while true {
+        let job = try { k.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return true }
+        loop {
+            let failed: Option<str> = try { store_all(job.writes)?; .None } catch { e => .Some("$e") }
+            let .Some(why) = failed else { break }
+            let _ = k.done.try_send(.Trouble { why })
+            if k.jobs.is_closed() { return false }
+            std.sys.Clock.sleep(std.time.seconds(1))
+        }
+        let _ = k.done.try_send(.Stored { ticket: job.ticket })
+    }
+    true
+}
+
+/// Call it once at startup. The tables can share a database with `store` and `accounts`.
+pub fn create_tables() needs { sql.Db } fails { sql.Error } {
+    // Without this, SQLite can lose the last changes in a power cut, after we announced them.
+    if sql.Db.dialect() == .Sqlite { sql.exec_script("PRAGMA synchronous = FULL")? }
+    sql.exec_script("CREATE TABLE IF NOT EXISTS guilds(id BIGINT PRIMARY KEY, title VARCHAR(20) NOT NULL)")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS guild_members(who BIGINT PRIMARY KEY, guild BIGINT NOT NULL, name VARCHAR(20) NOT NULL, rank BIGINT NOT NULL)")?
+}
+
+@derive(sql.Row)
+priv struct GuildRow { id: i64, title: str }
+@derive(sql.Row)
+priv struct MemberRow { who: i64, guild: i64, name: str, rank: i64 }
+
+/// The hall as it was last stored.
+pub fn load() -> Hall needs { sql.Db } fails { sql.Error } {
+    let h = Hall.new()
+    for g in sql"SELECT id, title FROM guilds".query_as<GuildRow>()? {
+        h.restore(.PutGuild { id: g.id.to_u64(), title: rampage.Name.of(std.bytes.of_str(g.title)) })
+    }
+    for m in sql"SELECT who, guild, name, rank FROM guild_members ORDER BY who".query_as<MemberRow>()? {
+        h.restore(.PutMember {
+            who: m.who.to_u64(),
+            member: Member { guild: m.guild.to_u64(), name: rampage.Name.of(std.bytes.of_str(m.name)), rank: m.rank.to_u8() },
+        })
+    }
+    h
+}
+
+/// Doing it twice does no harm.
+pub fn store_all(writes: [Write]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for w in writes { let _ = tx.exec(query_of(w))? }
+    })?
+}
+
+priv fn query_of(w: Write) -> sql.Query {
+    match w {
+        .PutGuild { id, title } => sql"INSERT INTO guilds(id, title) VALUES(${id.to_i64()}, ${title.text()}) ON CONFLICT (id) DO NOTHING"
+        .DropGuild { id } => sql"DELETE FROM guilds WHERE id = ${id.to_i64()}"
+        .PutMember { who, member } => sql"INSERT INTO guild_members(who, guild, name, rank) VALUES(${who.to_i64()}, ${member.guild.to_i64()}, ${member.name.text()}, ${member.rank.to_i64()}) ON CONFLICT (who) DO UPDATE SET guild = EXCLUDED.guild, name = EXCLUDED.name, rank = EXCLUDED.rank"
+        .DropMember { who } => sql"DELETE FROM guild_members WHERE who = ${who.to_i64()}"
+    }
+}

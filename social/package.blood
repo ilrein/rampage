@@ -1,0 +1,14 @@
+/// `social`: private messages and guilds that reach across every server of a world. `Hall` is one small
+/// server that knows who is online where and keeps the guilds; `Front` is each game server's line to it.
+Package {
+    name: "social"
+    version: "0.1.0"
+    entry: "social.main"
+    test_caps: [.Clock, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "rampage", caps: [.Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "store", caps: [.Clock] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

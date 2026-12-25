@@ -162,6 +162,17 @@ pub fn Outbox.write(mut o: Outbox, now_ns: u64, budget: u64, mut out: std.bytes.
     out.len() - start
 }
 
+/// Makes everything due that was sent more than `after_ns` ago, for when there is little time left.
+pub fn Outbox.hurry(mut o: Outbox, now_ns: u64, after_ns: u64) {
+    for l in mut o.lanes {
+        for p in mut l.queue {
+            if p.acked || p.sends == 0 || now_ns < p.sent_ns + after_ns { continue }
+            p.sends = 1
+            p.sent_ns = 0
+        }
+    }
+}
+
 /// Whether an acknowledgement of (`next`, `beyond`) covers `seq`.
 priv fn covers(next: u32, beyond: u32, seq: u32) -> bool {
     if newer(next, seq) { return true }
@@ -393,6 +404,9 @@ pub fn Reliable.read(mut r: Reliable, now_ns: u64, d: [u8], at: u64) -> bool {
 
 /// Takes the next delivered message. Call it until it answers `None` after each `read`.
 pub fn Reliable.next(mut r: Reliable) -> Option<Message> { r.inbox.pop() }
+
+/// See `Outbox.hurry`.
+pub fn Reliable.hurry(mut r: Reliable, now_ns: u64, after_ns: u64) { r.outbox.hurry(now_ns, after_ns) }
 
 /// How many of our messages the peer hasn't acknowledged yet.
 pub fn Reliable.waiting(r: Reliable) -> u64 { r.outbox.waiting() }

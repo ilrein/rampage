@@ -1,0 +1,437 @@
+/// The rules of the hall: who is online where, what guilds there are, and who may do what. There are no
+/// sockets, clocks or databases here. Game servers are known by their number.
+///
+/// A change to a guild is announced only once it is stored, so a crash can't take back what a player
+/// was told.
+namespace social
+
+pub const MEMBER: u8 = 0
+pub const OFFICER: u8 = 1
+pub const LEADER: u8 = 2
+
+/// How long someone may be between two servers before they count as offline.
+priv const CROSSING_NS: u64 = 10_000_000_000
+priv const INVITE_NS: u64 = 60_000_000_000
+priv const MAX_MISSED: u64 = 50
+pub const MAX_GUILD: u64 = 500
+
+@derive(Copy)
+priv struct Person {
+    name: rampage.Name,
+    zone: u32,
+    stamp: u64,
+    /// When they left `zone`; 0 while they are there.
+    left_ns: u64 = 0,
+}
+
+@derive(Copy, Eq)
+pub struct Member { guild: u64, name: rampage.Name, rank: u8 }
+
+@derive(Copy)
+priv struct Invite { guild: u64, until_ns: u64 }
+
+/// A change to store. Doing one twice changes nothing.
+@derive(Copy, Eq)
+pub enum Write {
+    PutGuild { id: u64, title: rampage.Name },
+    DropGuild { id: u64 },
+    PutMember { who: u64, member: Member },
+    DropMember { who: u64 },
+}
+
+pub struct Out { zone: u32, tell: Tell }
+
+/// Something to say. Who gets it on which server is worked out when it is said, as people move.
+priv enum Due {
+    Tell { zone: u32, tell: Tell },
+    Line { who: u64, line: Line },
+    Guild { guild: u64, line: Line },
+    Badge { who: u64 },
+}
+priv struct Held { ticket: u64, due: Vec<Due> }
+
+pub struct Hall {
+    /// What to send now.
+    out: Vec<Out>,
+    priv people: Map<u64, Person>,
+    /// Everyone in `people`, by folded name.
+    priv by_name: Map<rampage.Name, u64>,
+    /// People between two servers, and what they have missed.
+    priv crossing: Vec<u64>,
+    priv missed: Map<u64, Vec<Line>>,
+    priv members: Map<u64, Member>,
+    priv titles: Map<u64, rampage.Name>,
+    /// Folded titles, as no two guilds may look the same.
+    priv taken: Map<rampage.Name, u64>,
+    priv rosters: Map<u64, Vec<u64>>,
+    priv invites: Map<u64, Invite>,
+    priv next_guild: u64,
+    priv writes: Vec<Write>,
+    /// The number that the next batch of writes gets.
+    priv ticket: u64,
+    /// Said as soon as the batch with that number is stored.
+    priv held: Vec<Held>,
+    /// What the order at hand has said so far.
+    priv fresh: Vec<Due>,
+    priv now_ns: u64,
+}
+
+pub fn Hall.new() -> Hall {
+    Hall {
+        out: [], people: Map.new(), by_name: Map.new(), crossing: [], missed: Map.new(), members: Map.new(), titles: Map.new(),
+        taken: Map.new(), rosters: Map.new(), invites: Map.new(), next_guild: 1, writes: [], ticket: 1, held: [],
+        fresh: [], now_ns: 0,
+    }
+}
+
+/// Fills an empty hall with what was stored, guilds before their members.
+pub fn Hall.restore(mut h: Hall, w: Write) {
+    match w {
+        .PutGuild { id, title } => {
+            h.titles.insert(id, title)
+            h.taken.insert(title.folded(), id)
+            h.rosters.insert(id, [])
+            h.next_guild = std.num.max(h.next_guild, id + 1)
+        }
+        .PutMember { who, member } => {
+            if !h.titles.contains(member.guild) { return }
+            h.members.insert(who, member)
+            h.enlist(member.guild, who)
+        }
+        _ => {}
+    }
+}
+
+/// The changes to store since the last call, with a number to call `stored` with. Store batches in order.
+pub fn Hall.take_writes(mut h: Hall) -> Option<(u64, Vec<Write>)> {
+    if h.writes.len() == 0 { return .None }
+    let ticket = h.ticket
+    h.ticket += 1
+    .Some((ticket, std.mem.take(mut h.writes)))
+}
+
+/// Everything up to batch `ticket` is stored, so it can be announced.
+pub fn Hall.stored(mut h: Hall, ticket: u64) {
+    let later: Vec<Held> = []
+    for x in std.mem.take(mut h.held) {
+        if x.ticket > ticket { later.push(Held { ticket: x.ticket, due: x.due.clone() }); continue }
+        for d in x.due { h.settle(d) }
+    }
+    h.held = move later
+}
+
+/// How many people are online.
+pub fn Hall.online(h: Hall) -> u64 { h.people.len() }
+
+pub fn Hall.member(h: Hall, who: u64) -> Option<Member> { h.members.lookup(who) }
+
+/// Game server `zone` said something.
+pub fn Hall.hear(mut h: Hall, zone: u32, ask: Ask) {
+    let writes = h.writes.len()
+    match ask {
+        .Here { who, stamp, new, name } => h.arrive(zone, who, stamp, new, name)
+        .Gone { who, stamp } => {
+            if h.people.lookup(who) is .Some(p) {
+                if p.zone == zone && p.stamp == stamp && p.left_ns == 0 {
+                    h.people.insert(who, Person { left_ns: std.num.max(h.now_ns, 1), ..p })
+                    if !h.crossing.contains(who) { h.crossing.push(who) }
+                }
+            }
+            h.say(zone, .Farewell { who, stamp })
+        }
+        .Typed { who, text } => {
+            // Their next server may have spoken up before this came from the last one, so any may speak for them.
+            if h.people.lookup(who) is .Some(p) { h.typed(who, p, text) }
+        }
+        .Missed { who, line } => h.tell(who, line.clone())
+    }
+    let due = std.mem.take(mut h.fresh)
+    if h.writes.len() > writes {
+        h.held.push(Held { ticket: h.ticket, due: move due })
+    } else {
+        for d in due { h.settle(d) }
+    }
+}
+
+/// The connection to `zone` ended. Whoever was there is offline until some server says otherwise.
+pub fn Hall.zone_lost(mut h: Hall, zone: u32) {
+    let gone: Vec<u64> = []
+    h.people.for_each { who, p => if p.zone == zone && p.left_ns == 0 { gone.push(who) } }
+    for who in gone { h.forget(who) }
+}
+
+/// Call it regularly: whoever has been between servers for too long is offline.
+pub fn Hall.tick(mut h: Hall, now_ns: u64) {
+    h.now_ns = now_ns
+    for who in std.mem.take(mut h.crossing) {
+        let .Some(p) = h.people.lookup(who) else { continue }
+        if p.left_ns == 0 { continue }
+        if now_ns <= p.left_ns + CROSSING_NS { h.crossing.push(who); continue }
+        h.forget(who)
+        h.guild_notice(who, "${p.name.text()} went offline.")
+    }
+    let old: Vec<u64> = []
+    for (who, i) in h.invites.entries() { if now_ns > i.until_ns { old.push(who) } }
+    for who in old { let _ = h.invites.remove(who) }
+    for d in std.mem.take(mut h.fresh) { h.settle(d) }
+}
+
+priv fn Hall.forget(mut h: Hall, who: u64) {
+    if h.people.remove(who) is .Some(p) {
+        if h.by_name.lookup(p.name.folded()) == .Some(who) { let _ = h.by_name.remove(p.name.folded()) }
+    }
+    let _ = h.missed.remove(who)
+}
+
+priv fn Hall.arrive(mut h: Hall, zone: u32, who: u64, stamp: u64, new: bool, name: rampage.Name) {
+    let known = h.people.lookup(who)
+    if known is .Some(p) {
+        // A late word about an earlier stay.
+        if stamp < p.stamp { h.say(zone, .Farewell { who, stamp }); return }
+        if p.zone != zone && p.left_ns == 0 { h.say(p.zone, .Farewell { who, stamp: p.stamp }) }
+    }
+    h.people.insert(who, Person { name, zone, stamp })
+    h.by_name.insert(name.folded(), who)
+    h.badge(who)
+    if new && known is .None { h.guild_notice(who, "${name.text()} is online.") }
+    if h.missed.remove(who) is .Some(lines) { for l in lines { h.tell(who, l.clone()) } }
+}
+
+priv fn Hall.say(mut h: Hall, zone: u32, move tell: Tell) { h.fresh.push(.Tell { zone, tell: move tell }) }
+
+/// Tells `who` their guild.
+priv fn Hall.badge(mut h: Hall, who: u64) { h.fresh.push(.Badge { who }) }
+
+priv fn Hall.tell(mut h: Hall, who: u64, move line: Line) { h.fresh.push(.Line { who, line: move line }) }
+
+priv fn Hall.tell_guild(mut h: Hall, guild: u64, move line: Line) { h.fresh.push(.Guild { guild, line: move line }) }
+
+priv fn Hall.title(h: Hall, guild: u64) -> rampage.Name { h.titles.lookup(guild) ?? rampage.Name.of(b"") }
+
+priv fn Hall.notice(mut h: Hall, who: u64, text: str) {
+    h.tell(who, Line { kind: NOTICE, name: rampage.Name.of(b""), text: std.bytes.of_str(text) })
+}
+
+/// Sends something to where its readers are now.
+priv fn Hall.settle(mut h: Hall, d: Due) {
+    match d {
+        .Tell { zone, tell } => h.out.push(Out { zone, tell: tell.clone() })
+        .Line { who, line } => h.deliver(who, line)
+        .Badge { who } => {
+            let .Some(p) = h.people.lookup(who) else { return }
+            let guild = if h.members.lookup(who) is .Some(m) { m.guild } else { 0 }
+            h.out.push(Out { zone: p.zone, tell: .Badge { who, guild, title: h.title(guild) } })
+        }
+        .Guild { guild, line } => {
+            // One item for every server that has a member; the server knows who they are.
+            let zones: Vec<u32> = []
+            for who in h.roster(guild) {
+                let .Some(p) = h.people.lookup(who) else { continue }
+                if p.left_ns != 0 { h.deliver(who, line) } else if !zones.contains(p.zone) { zones.push(p.zone) }
+            }
+            for zone in zones { h.out.push(Out { zone, tell: .ToGuild { guild, line: line.clone() } }) }
+        }
+    }
+}
+
+/// Passes `line` to `who`, or keeps it until they arrive on their next server.
+priv fn Hall.deliver(mut h: Hall, who: u64, line: Line) {
+    let .Some(p) = h.people.lookup(who) else { return }
+    if p.left_ns == 0 {
+        h.out.push(Out { zone: p.zone, tell: .To { who, line: line.clone() } })
+        return
+    }
+    let waiting = h.missed.remove(who) ?? []
+    if waiting.len() < MAX_MISSED { waiting.push(line.clone()) }
+    h.missed.insert(who, move waiting)
+}
+
+/// Something about `who` that their guild should know.
+priv fn Hall.guild_notice(mut h: Hall, who: u64, text: str) {
+    let .Some(m) = h.members.lookup(who) else { return }
+    h.tell_guild(m.guild, Line { kind: NOTICE, name: rampage.Name.of(b""), text: std.bytes.of_str(text) })
+}
+
+priv fn Hall.roster(h: Hall, guild: u64) -> Vec<u64> { h.rosters.lookup(guild) ?? [] }
+
+priv fn Hall.enlist(mut h: Hall, guild: u64, who: u64) {
+    let all = h.rosters.remove(guild) ?? []
+    all.push(who)
+    h.rosters.insert(guild, move all)
+}
+
+/// Takes `who` out of their guild. The last one out dissolves it.
+priv fn Hall.discharge(mut h: Hall, who: u64) {
+    let .Some(m) = h.members.remove(who) else { return }
+    h.writes.push(.DropMember { who })
+    let all = h.rosters.remove(m.guild) ?? []
+    all.retain { x => x != who }
+    if all.len() > 0 {
+        h.rosters.insert(m.guild, move all)
+    } else {
+        let _ = h.taken.remove(h.title(m.guild).folded())
+        let _ = h.titles.remove(m.guild)
+        h.writes.push(.DropGuild { id: m.guild })
+    }
+    h.badge(who)
+}
+
+priv fn Hall.set_member(mut h: Hall, who: u64, member: Member) {
+    h.members.insert(who, member)
+    h.writes.push(.PutMember { who, member })
+}
+
+/// Splits off the first word. Neither part has spaces around it.
+priv fn first_word(text: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let from: u64 = 0
+    while from < text.len() && text[from] == 32 { from += 1 }
+    let end = from
+    while end < text.len() && text[end] != 32 { end += 1 }
+    let rest = end
+    while rest < text.len() && text[rest] == 32 { rest += 1 }
+    let last = text.len()
+    while last > rest && text[last - 1] == 32 { last -= 1 }
+    (text[from..end].to_vec(), text[rest..last].to_vec())
+}
+
+/// The first word of a command in lower case.
+priv fn command(text: [u8]) -> (str, Vec<u8>) {
+    let (word, rest) = first_word(text)
+    // Only the start matters, and a name's 20 bytes are enough for any command.
+    (rampage.Name.of(word).folded().text(), rest)
+}
+
+priv const HELP: str = "/w NAME TEXT whispers. /g TEXT talks to your guild. /guild create NAME, invite NAME, accept, decline, leave, list, kick NAME, promote NAME, demote NAME, lead NAME."
+
+priv fn Hall.typed(mut h: Hall, who: u64, p: Person, text: [u8]) {
+    let (word, rest) = command(text)
+    if word == "/w" || word == "/whisper" || word == "/tell" { return h.whisper(who, p, rest) }
+    if word == "/g" {
+        let .Some(m) = h.members.lookup(who) else { return h.notice(who, "You aren't in a guild.") }
+        if rest.len() > 0 { h.tell_guild(m.guild, Line { kind: GUILD, name: p.name, text: rest }) }
+        return
+    }
+    if word != "/guild" { return h.notice(who, HELP) }
+    let (what, target) = command(rest)
+    match what {
+        "create" => h.create(who, p, target)
+        "invite" => h.invite(who, p, target)
+        "accept" => h.accept(who, p)
+        "decline" => {
+            h.notice(who, if h.invites.remove(who) is .Some(_) { "Declined." } else { "Nobody has invited you." })
+        }
+        "leave" => h.leave(who, p)
+        "list" => h.list(who)
+        "kick" | "promote" | "demote" | "lead" => h.rule(who, p, what, target)
+        _ => h.notice(who, HELP)
+    }
+}
+
+priv fn Hall.whisper(mut h: Hall, who: u64, p: Person, rest: [u8]) {
+    let (name, text) = first_word(rest)
+    if text.len() == 0 { return h.notice(who, "Say /w NAME TEXT.") }
+    let online = if name.len() > rampage.MAX_NAME { Option<u64>.None } else { h.by_name.lookup(rampage.Name.of(name).folded()) }
+    let .Some(other) = online else { return h.notice(who, "Nobody called ${rampage.Name.of(name).text()} is online.") }
+    let known = h.people.lookup(other)
+    h.tell(other, Line { kind: WHISPER, name: p.name, text: text.clone() })
+    if known is .Some(o) { h.tell(who, Line { kind: WHISPERED, name: o.name, text }) }
+}
+
+priv fn Hall.create(mut h: Hall, who: u64, p: Person, title: [u8]) {
+    if h.members.contains(who) { return h.notice(who, "Leave your guild first.") }
+    if title.len() < 3 || title.len() > rampage.MAX_NAME || title.any({ c => c < 32 || c > 126 }) {
+        return h.notice(who, "A guild's name has 3 to 20 plain letters, digits, spaces or signs.")
+    }
+    let name = rampage.Name.of(title)
+    if h.taken.contains(name.folded()) { return h.notice(who, "There is a guild called ${name.text()} already.") }
+    let id = h.next_guild
+    h.next_guild += 1
+    h.titles.insert(id, name)
+    h.taken.insert(name.folded(), id)
+    h.writes.push(.PutGuild { id, title: name })
+    h.enlist(id, who)
+    h.set_member(who, Member { guild: id, name: p.name, rank: LEADER })
+    h.badge(who)
+    h.notice(who, "You founded ${name.text()}. Invite people with /guild invite NAME.")
+}
+
+priv fn Hall.invite(mut h: Hall, who: u64, p: Person, target: [u8]) {
+    let .Some(m) = h.members.lookup(who) else { return h.notice(who, "You aren't in a guild.") }
+    if m.rank < OFFICER { return h.notice(who, "Only officers and the leader can invite.") }
+    let name = rampage.Name.of(target)
+    let .Some(other) = h.by_name.lookup(name.folded()) else { return h.notice(who, "Nobody called ${name.text()} is online.") }
+    if h.members.contains(other) { return h.notice(who, "${name.text()} is in a guild already.") }
+    // A second invitation can't replace the first, or a player might accept another than the one they read.
+    if h.invites.contains(other) { return h.notice(who, "${name.text()} is still thinking about an invitation.") }
+    h.invites.insert(other, Invite { guild: m.guild, until_ns: h.now_ns + INVITE_NS })
+    h.notice(other, "${p.name.text()} invites you to the guild ${h.title(m.guild).text()}. Say /guild accept or /guild decline.")
+    h.notice(who, "You invited ${name.text()}.")
+}
+
+priv fn Hall.accept(mut h: Hall, who: u64, p: Person) {
+    let .Some(i) = h.invites.remove(who) else { return h.notice(who, "Nobody has invited you.") }
+    if h.members.contains(who) { return h.notice(who, "Leave your guild first.") }
+    let size = h.roster(i.guild).len()
+    if size == 0 { return h.notice(who, "That guild is no more.") }
+    if size >= MAX_GUILD { return h.notice(who, "That guild is full.") }
+    h.enlist(i.guild, who)
+    h.set_member(who, Member { guild: i.guild, name: p.name, rank: MEMBER })
+    h.badge(who)
+    h.guild_notice(who, "${p.name.text()} joined the guild.")
+}
+
+priv fn Hall.leave(mut h: Hall, who: u64, p: Person) {
+    let .Some(m) = h.members.lookup(who) else { return h.notice(who, "You aren't in a guild.") }
+    let size = h.roster(m.guild).len()
+    if m.rank == LEADER && size > 1 { return h.notice(who, "Name a new leader first, with /guild lead NAME.") }
+    h.discharge(who)
+    h.notice(who, if size > 1 { "You left the guild." } else { "You were the last one, so the guild is no more." })
+    h.tell_guild(m.guild, Line { kind: NOTICE, name: rampage.Name.of(b""), text: std.bytes.of_str("${p.name.text()} left the guild.") })
+}
+
+priv fn rank_name(rank: u8) -> str { if rank == LEADER { "leader" } else if rank == OFFICER { "officer" } else { "member" } }
+
+priv fn Hall.list(mut h: Hall, who: u64) {
+    let .Some(m) = h.members.lookup(who) else { return h.notice(who, "You aren't in a guild.") }
+    let words: Vec<str> = []
+    let more: u64 = 0
+    let all = h.roster(m.guild)
+    // The highest ranks first, then whoever is online.
+    for (rank, online) in [(LEADER, true), (LEADER, false), (OFFICER, true), (OFFICER, false), (MEMBER, true), (MEMBER, false)] {
+        for x in all {
+            let .Some(one) = h.members.lookup(x) else { continue }
+            if one.rank != rank || h.people.contains(x) != online { continue }
+            if words.len() == 12 { more += 1; continue }
+            let title = if rank == MEMBER { "" } else { " (${rank_name(rank)})" }
+            words.push("${one.name.text()}$title${if online { "" } else { ", offline" }}")
+        }
+    }
+    let tail = if more == 0 { "" } else { "; and $more more" }
+    h.notice(who, "${h.title(m.guild).text()}: ${std.text.join(words, "; ")}$tail.")
+}
+
+/// Kicking, and handing out ranks.
+priv fn Hall.rule(mut h: Hall, who: u64, p: Person, what: str, target: [u8]) {
+    let .Some(m) = h.members.lookup(who) else { return h.notice(who, "You aren't in a guild.") }
+    let name = rampage.Name.of(target)
+    let found: Option<u64> = .None
+    for x in h.roster(m.guild) {
+        if h.members.lookup(x) is .Some(one) { if one.name.folded() == name.folded() { found = .Some(x) } }
+    }
+    let .Some(other) = found else { return h.notice(who, "Nobody in your guild is called ${name.text()}.") }
+    let .Some(o) = h.members.lookup(other) else { return }
+    if other == who { return h.notice(who, "You can't do that to yourself.") }
+    if what == "kick" {
+        if m.rank <= o.rank { return h.notice(who, "You can only remove people of a lower rank.") }
+        h.discharge(other)
+        h.notice(other, "${p.name.text()} removed you from the guild.")
+        h.guild_notice(who, "${p.name.text()} removed ${o.name.text()} from the guild.")
+        return
+    }
+    if m.rank != LEADER { return h.notice(who, "Only the leader can do that.") }
+    let rank = match what { "promote" => OFFICER, "demote" => MEMBER, _ => LEADER }
+    if rank == o.rank { return h.notice(who, "${o.name.text()} already is ${rank_name(rank)}.") }
+    if rank == LEADER { h.set_member(who, Member { rank: OFFICER, ..m }) }
+    h.set_member(other, Member { rank, ..o })
+    h.guild_notice(who, "${o.name.text()} is now ${rank_name(rank)}.")
+}

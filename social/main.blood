@@ -1,0 +1,148 @@
+/// The hall: `RAMPAGE_KEY=<64 hex digits> blood run --release social.main -- [PORT] [DATABASE]`.
+/// One is enough for a whole world. Game servers connect to it with `Front`, on UDP.
+namespace social
+
+priv const REPORT_TICKS: u64 = 600
+
+/// The hall as a Rampage server, whose players are the game servers. That way the connections are
+/// encrypted, guaranteed and tested already.
+pub struct Desk {
+    hall: Hall,
+    /// The entity that stands for each game server.
+    priv zones: Map<u32, u32>,
+    priv packs: Map<u32, Pack>,
+}
+
+pub fn Desk.new(move hall: Hall) -> Desk { Desk { hall: move hall, zones: Map.new(), packs: Map.new() } }
+
+pub fn config() -> rampage.Config {
+    rampage.Config { max_packets: 1000, max_orders: 5000, mail_packets: 20, world_size: 1000, view: 1000 }
+}
+
+impl rampage.Game for Desk {
+    fn join(mut _g: Self, _w: rampage.World, _zone: u64, _saved: Option<Vec<u8>>) -> rampage.Entity { rampage.Entity {} }
+    fn save(_g: Self, _e: rampage.Entity) -> Vec<u8> { [] }
+
+    fn message(mut g: Self, mut w: rampage.World, from: u32, _lane: u64, bytes: [u8]) {
+        let .Some(at) = w.find(from) else { return }
+        let zone = w.entities[at].character.to_u32()
+        g.zones.insert(zone, from)
+        let next: u64 = 0
+        while next < bytes.len() {
+            let .Some((ask, end)) = Ask.read(bytes, next) else { return }
+            g.hall.hear(zone, ask)
+            next = end
+        }
+    }
+
+    fn left(mut g: Self, mut _w: rampage.World, zone: u64) {
+        let _ = g.zones.remove(zone.to_u32())
+        g.hall.zone_lost(zone.to_u32())
+    }
+
+    fn tick(mut _g: Self, mut _w: rampage.World) {}
+}
+
+/// Sends what the hall has to say. Call it after each tick.
+pub fn send_all(mut s: rampage.Server<Desk>) {
+    let packs: Map<u32, Pack> = Map.new()
+    for o in std.mem.take(mut s.game.hall.out) {
+        let p = packs.remove(o.zone) ?? Pack.new()
+        p.tell(o.tell)
+        packs.insert(o.zone, move p)
+    }
+    for zone in packs.keys() {
+        let .Some(entity) = s.game.zones.lookup(zone) else { continue }
+        let .Some(p) = packs.remove(zone) else { continue }
+        for m in p.take() { s.world.tell(entity, 0, m) }
+    }
+}
+
+@derive(Copy)
+priv struct BadKey {}
+
+priv fn shared_key() -> [u8; 32] needs { std.sys.Env } fails { BadKey } {
+    let key: [u8; 32] = [7; 32]
+    let .Some(hex) = std.sys.Env.var("RAMPAGE_KEY") else { return key }
+    if hex.len() != 64 { fail BadKey {} }
+    try { let _ = std.enc.hex_decode(hex, mut key)? } catch { std.Malformed { .. } => fail BadKey {} }
+    key
+}
+
+priv fn serve(port: u16)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, store.Store, sql.Db,
+    }
+    fails { std.sys.IoError, std.os.Errno, sql.Error, BadKey } {
+    let key = shared_key()?
+    if std.sys.Env.var("RAMPAGE_KEY") is .None {
+        std.sys.Stdio.eprintln("social: RAMPAGE_KEY isn't set, so anyone can pose as a game server. Use this for testing only.")
+    }
+    create_tables()?
+    let hall = load()?
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let server = rampage.Server.new(Desk.new(move hall), key, HALL, config())?
+    let saver = store.Saver.new()
+    defer store.Saver.release(move saver)
+    let keeper = Keeper.new()
+    defer Keeper.release(move keeper)
+    let clock = rampage.Loop.open(fd, server.tick_hz())?
+    defer { rampage.Loop.close(move clock) ?? () }
+    std.sys.Stdio.eprintln("social: the hall is open on UDP port $port")
+    scope {
+        let worker = fork { saver.run() }
+        let clerk = fork { keeper.run() }
+        let result = try {
+            while (std.sys.Signals.try_recv(signals) ?? .None) is .None {
+                clock.turn(mut server, fd, saver)?
+                turn(mut server, keeper, std.sys.Clock.now())
+                if server.world.tick.to_u64() % REPORT_TICKS == 0 {
+                    std.sys.Stdio.eprintln("social: ${server.players()} game servers, ${server.game.hall.online()} people online")
+                }
+            }
+        }
+        let _ = server.finish(fd, saver)
+        keeper.close()
+        worker.join_ok()
+        std.sys.Stdio.eprintln(if clerk.join_ok() { "social: everything is stored" } else { "social: the database failed; the last guild changes are lost" })
+        result?
+    }
+}
+
+/// What the hall does after each tick: store what changed, and say what may be said.
+pub fn turn(mut s: rampage.Server<Desk>, k: Keeper, now_ns: u64) needs { std.sys.Stdio } {
+    s.game.hall.tick(now_ns)
+    if s.game.hall.take_writes() is .Some((ticket, writes)) { k.keep(ticket, writes.clone()) }
+    while k.kept() is .Some(news) {
+        match news {
+            .Stored { ticket } => s.game.hall.stored(ticket)
+            .Trouble { why } => std.sys.Stdio.eprintln("social: can't store guild changes, trying again: $why")
+        }
+    }
+    send_all(mut s)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, store.Memory } {
+        let args = std.os.args()
+        let port = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 7700 }
+        if port == 0 || port > 65535 {
+            std.sys.Stdio.eprintln("usage: social.main -- [PORT] [DATABASE]")
+            return 2
+        }
+        let path = if args.len() > 1 { args[1].clone() } else { "social.db" }
+        try {
+            provide { sql.sqlite.Open(path, .{}) } { serve(port.to_u16())? }
+            0
+        } catch {
+            BadKey {} => { std.sys.Stdio.eprintln("social: RAMPAGE_KEY must be 64 hex digits, from `openssl rand -hex 32`"); 1 }
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("social: no random bytes from the system"); 1 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("social: network: $kind"); 1 }
+            _ => { std.sys.Stdio.eprintln("social: can't use the database $path"); 1 }
+        }
+    }
+}
