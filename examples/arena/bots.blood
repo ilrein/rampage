@@ -20,7 +20,7 @@ priv fn play() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, 
         let fd = std.sys.Net.socket(.V4, .Datagram)?
         fds.push_linear(move fd)
         std.sys.Net.set_nonblocking(fds[fds.len() - 1], true)?
-        bots.push(rampage.Client.new(server, rampage.Login.mint(key, FIRST_BOT + i, rampage.unix_now() + 60)?))
+        bots.push(arena.guest(server, key, FIRST_BOT + i)?)
     }
     let heard: u64 = 0
     let end = std.sys.Clock.now() + seconds * 1_000_000_000

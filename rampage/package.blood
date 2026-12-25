@@ -4,5 +4,6 @@ Package {
     name: "rampage"
     version: "0.1.0"
     caps: [.Clock, .Net, .Random, .Scheduler]
+    deps: [Dep { name: "store", caps: [.Clock] }]
     test_caps: [.Clock, .Net, .Random, .Scheduler]
 }

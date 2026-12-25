@@ -1,0 +1,100 @@
+/// The loop around a server: the clock, the socket and the database.
+namespace rampage
+
+/// How long shutting down may take before what is still unsaved is given up.
+priv const SHUTDOWN_NS: u64 = 10_000_000_000
+
+/// Keeps time for a server. A program's main loop is:
+///
+///     let saver = store.Saver.new()
+///     defer store.Saver.release(move saver)
+///     let clock = rampage.Loop.open(fd, server.tick_hz())?
+///     defer rampage.Loop.close(move clock) ?? ()
+///     scope {
+///         let worker = fork { saver.run() }
+///         while playing { clock.turn(mut server, fd, saver)? }
+///         server.finish(fd, saver)
+///         worker.join_ok()
+///     }
+///
+/// Characters are loaded and saved by that worker, so a slow database delays logins but never the world.
+pub struct Loop { poller: std.sys.Poller, step: u64, due: u64 }
+
+/// `fd` is a non-blocking UDP socket.
+pub fn Loop.open(fd: std.os.Fd, tick_hz: u16) -> Loop needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let step: u64 = 1_000_000_000 / tick_hz.to_u64()
+    let poller = std.sys.Poll.open()?
+    match try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) {
+        .Ok(_) => Loop { poller: move poller, step, due: std.sys.Clock.now() + step }
+        .Err(e) => { std.sys.Poll.close(mut poller) ?? (); fail e }
+    }
+}
+
+pub fn Loop.close(move l: Loop) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let Loop { poller, .. } = move l
+    std.sys.Poll.close(mut poller)?
+}
+
+/// Serves the players until the next tick is due, then runs that tick.
+pub fn Loop.turn<G: Game>(mut l: Loop, mut s: Server<G>, fd: std.os.Fd, saver: store.Saver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        if now < l.due { let _ = std.sys.Poll.wait(mut l.poller, mut events, .Some(l.due - now))? }
+        s.receive(fd, std.sys.Clock.now(), unix_now())
+        s.exchange(fd, saver)
+        if std.sys.Clock.now() >= l.due { break }
+    }
+    s.tick(fd, std.sys.Clock.now())
+    l.due += l.step
+    // After a long stall, skip what was missed instead of racing through it.
+    let after = std.sys.Clock.now()
+    if after > l.due + l.step * 5 {
+        s.stats.skipped += (after - l.due) / l.step
+        l.due = after + l.step
+    }
+}
+
+/// Sends everyone away, waits up to ten seconds for their characters to be saved, and lets the
+/// saver's worker end. Answers whether everything was saved.
+pub fn Server.finish<G: Game>(mut s: Server<G>, fd: std.os.Fd, saver: store.Saver) -> bool
+    needs { std.sys.Net, std.sys.Clock } {
+    s.shut_down(fd)
+    let deadline = std.sys.Clock.now() + SHUTDOWN_NS
+    while !s.books.is_settled() && std.sys.Clock.now() < deadline {
+        s.exchange(fd, saver)
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    saver.close()
+    s.books.is_settled()
+}
+
+/// Seconds since 1970.
+pub fn unix_now() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64() }
+
+/// Hands the saver what the books want, and the server what the saver found. Never waits.
+pub fn Server.exchange<G: Game>(mut s: Server<G>, fd: std.os.Fd, saver: store.Saver) needs { std.sys.Net, std.sys.Clock } {
+    while saver.collect() is .Some(answer) {
+        match move answer {
+            .Loaded { character, saved: .Some(r) } => {
+                let store.Saved { version, data } = move r
+                s.loaded(fd, character, version, .Some(move data))
+            }
+            .Loaded { character, saved: .None } => s.loaded(fd, character, 0, .None)
+            .LoadFailed { character, .. } => s.load_failed(fd, character)
+            // Each save goes alone, so its ticket can simply be the character.
+            .Saved { ticket } => s.books.saved(ticket)
+            .Stale { character, .. } => s.lost(fd, character)
+            .SaveFailed { ticket, .. } => s.books.save_failed(ticket, std.sys.Clock.now())
+        }
+    }
+    for w in std.mem.take(mut s.books.work) {
+        match w {
+            .Load { character } => saver.load(character)
+            .Save { character, version, data } => {
+                saver.save(character, [store.Save { character, version, data: data.clone() }])
+            }
+        }
+    }
+}

@@ -18,20 +18,23 @@ pub fn shared_key() -> [u8; 32] needs { std.sys.Env, std.sys.Stdio } {
         std.sys.Stdio.eprintln("arena: RAMPAGE_KEY isn't set, so anyone can log in as anyone. Use this for testing only.")
         return key
     }
-    let bytes = std.enc.hex_decode(hex) ?? []
-    if bytes.len() != 32 {
+    let digits = std.bytes.of_str(hex)
+    let valid = digits.len() == 64 && digits.all { d => std.enc.HEX_VALUES[d.to_u64()] < 16 }
+    if !valid {
         std.sys.Stdio.eprintln("arena: RAMPAGE_KEY must be 64 hex digits; using the test key")
         return key
     }
-    for i in 0..32u64 { key[i] = bytes[i] }
+    for i in 0..32u64 {
+        key[i] = std.enc.HEX_VALUES[digits[i * 2].to_u64()] * 16 + std.enc.HEX_VALUES[digits[i * 2 + 1].to_u64()]
+    }
     key
 }
 
 priv fn serve()
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, store.Store,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, store.Store,
     }
-    fails { std.sys.IoError } {
+    fails { std.sys.IoError, std.os.Errno } {
     let port = number(0, 7777).to_u16()
     let metres = std.num.clamp(number(2, 1000), 10, 100_000).to_i32()
     let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))?
@@ -40,30 +43,45 @@ priv fn serve()
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move signals) ?? () }
     let server = rampage.Server.new(
-        arena.Arena.new(std.sys.Clock.now()), shared_key(), rampage.Config { world_size: metres * 1000 },
-    )
+        arena.Arena.new(std.sys.Clock.now()), shared_key(), arena.SERVER, rampage.Config { world_size: metres * 1000 },
+    )?
     server.game.populate(mut server.world, number(1, 1000))
     std.sys.Stdio.eprintln("arena: listening on UDP port $port. Ctrl-C saves everyone and stops.")
     let before = server.stats
     let began = std.sys.Clock.now()
-    server.run(fd) { s =>
-        if s.world.tick.to_u64() % REPORT_TICKS == 0 {
-            let now = std.sys.Clock.now()
-            let ms = std.num.max((now - began) / 1_000_000, 1)
-            let kbit = (s.stats.bytes_sent - before.bytes_sent) * 8 / ms
-            std.sys.Stdio.eprintln(
-                "tick ${s.world.tick}: ${s.players()} players, ${s.stats.snapshots - before.snapshots} snapshots in $ms ms, $kbit kbit/s out, ${s.stats.skipped - before.skipped} ticks skipped",
-            )
-            before = s.stats
-            began = now
+    let saver = store.Saver.new()
+    defer store.Saver.release(move saver)
+    let clock = rampage.Loop.open(fd, server.tick_hz())?
+    defer { rampage.Loop.close(move clock) ?? () }
+    scope {
+        let worker = fork { saver.run() }
+        // On an error we still save everyone before passing it on.
+        let result = try {
+            while (std.sys.Signals.try_recv(signals) ?? .None) is .None {
+                clock.turn(mut server, fd, saver)?
+                if server.world.tick.to_u64() % REPORT_TICKS != 0 { continue }
+                let now = std.sys.Clock.now()
+                let ms = std.num.max((now - began) / 1_000_000, 1)
+                let kbit = (server.stats.bytes_sent - before.bytes_sent) * 8 / ms
+                std.sys.Stdio.eprintln(
+                    "tick ${server.world.tick}: ${server.players()} players, ${server.stats.snapshots - before.snapshots} snapshots in $ms ms, $kbit kbit/s out, ${server.stats.skipped - before.skipped} ticks skipped",
+                )
+                before = server.stats
+                began = now
+            }
         }
-        (std.sys.Signals.try_recv(signals) ?? .None) is .None
-    }?
-    std.sys.Stdio.eprintln(if server.books.is_settled() { "arena: everyone is saved" } else { "arena: gave up on the database; some progress is lost" })
+        let saved = server.finish(fd, saver)
+        worker.join_ok()
+        std.sys.Stdio.eprintln(if saved { "arena: everyone is saved" } else { "arena: gave up on the database; some progress is lost" })
+        result?
+    }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, store.Memory } {
-        try { serve()?; 0 } catch { e => { std.sys.Stdio.eprintln("arena: ${e.path}: ${e.kind}"); 1 } }
+        try { serve()?; 0 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("arena: $path: $kind"); 1 }
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("arena: no random bytes from the system"); 1 }
+        }
     }
 }

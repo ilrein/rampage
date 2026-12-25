@@ -69,7 +69,7 @@ impl rampage.Game for Arena {
     }
 
     /// Chat: whoever is in earshot hears it, with the speaker's entity id in front.
-    fn message(mut _g: Self, mut w: rampage.World, from: u32, lane: u8, bytes: [u8]) {
+    fn message(mut _g: Self, mut w: rampage.World, from: u32, lane: u64, bytes: [u8]) {
         if lane != rampage.LANE_CHAT || bytes.len() == 0 || bytes.len() > LONGEST_LINE { return }
         let .Some(at) = w.find(from) else { return }
         let line: Vec<u8> = []
@@ -116,4 +116,18 @@ pub fn stride(input: rampage.Input) -> (i32, i32) {
     let dy = input.dy.to_i32()
     let len = std.num.max((dx * dx + dy * dy).to_f64().sqrt().to_i32(), 127)
     (dx * SPEED / len, dy * SPEED / len)
+}
+
+/// Arena is one server, so its number is always the same.
+pub const SERVER: u32 = 1
+
+/// A ready client for `character`. A real game asks its login service for the grant, after a password
+/// check. Here whoever knows the key is their own login service.
+pub fn guest(addr: std.sys.SocketAddr, key: [u8; 32], character: u64) -> rampage.Client
+    needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)?
+    let random: [u8; 64] = [0; 64]
+    for i in 0..64u64 { random[i] = fresh[i] }
+    let grant = rampage.Grant.issue(key, random, character, SERVER, rampage.unix_now() + 60)
+    rampage.Client.new(addr, move grant, std.bytes.load_u64_le(fresh, 64))
 }
