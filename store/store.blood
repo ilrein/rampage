@@ -1,0 +1,35 @@
+/// The store's interface. It keeps bytes: what a character is made of is the game's business.
+namespace store
+
+/// One character's next record. `version` is the one it replaces, plus 1; a new character starts at 1.
+@derive(Eq, Show)
+pub struct Save {
+    character: u64,
+    version: u64,
+    data: Vec<u8>,
+}
+
+/// A stored record.
+@derive(Eq, Show)
+pub struct Saved {
+    version: u64,
+    data: Vec<u8>,
+}
+
+/// The record of `character` isn't the one this save was meant to replace: someone else wrote it.
+@derive(Copy, Eq, Show)
+pub struct Stale { character: u64 }
+
+/// The store didn't answer. A save may or may not have been written, so load again to find out.
+@derive(Copy, Eq, Show)
+pub struct Unavailable {}
+
+pub service Store {
+    /// The newest record, or `None` for a character that was never saved.
+    fn load(character: u64) -> Option<Saved> fails { Unavailable }
+
+    /// Writes every record in `batch`, or none of them, so what two characters trade is saved for both
+    /// or for neither. The versions must match exactly. A server that lost a character while it
+    /// stalled then can't overwrite the new owner's record, however far its own count has run.
+    fn save(batch: [Save]) fails { Stale, Unavailable }
+}
