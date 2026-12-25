@@ -1,4 +1,4 @@
 Workspace {
-    members: ["rampage", "examples/arena"]
+    members: ["rampage", "examples/arena", "gateway"]
     toolchain: "0.0.23"
 }

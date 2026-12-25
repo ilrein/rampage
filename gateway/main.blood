@@ -1,0 +1,50 @@
+/// `blood run --release gateway.main -- [PORT] [SERVER] [WEB_FOLDER]`: open
+/// http://localhost:PORT to play on the game server at SERVER, such as `127.0.0.1:7777`.
+namespace gateway
+
+priv const MAX_ASSET: u64 = 4_000_000
+priv const REPORT_NS: u64 = 10_000_000_000
+
+/// Every file directly inside `dir`, ready to serve.
+priv fn load_assets(dir: str) -> Vec<Asset> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let assets: Vec<Asset> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.hidden || e.name.starts_with(".") || e.kind != .File { continue }
+        let body = std.sys.Fs.read_regular_bounded("$dir/${e.name}", MAX_ASSET)?
+        assets.push(Asset { path: "/${e.name}", mime: mime_of(e.name), body: body.into_vec() })
+    }
+    assets
+}
+
+priv fn serve() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let port = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 8080 } else { 8080 }
+    let server = if args.len() > 1 { std.sys.SocketAddr.parse(args[1])? } else { std.sys.SocketAddr.localhost(7777) }
+    let assets = load_assets(if args.len() > 2 { args[2] } else { "web" })?
+    let g = Gateway.open(std.sys.SocketAddr.unspecified(port.to_u16()), Config { server }, move assets)?
+    defer g.close()
+    std.sys.Stdio.eprintln("gateway: open http://localhost:${g.port()?} to play on ${server.text()}")
+    let before = g.stats
+    let report_ns = std.sys.Clock.now() + REPORT_NS
+    while true {
+        g.step(1_000_000_000)?
+        if std.sys.Clock.now() < report_ns { continue }
+        report_ns = std.sys.Clock.now() + REPORT_NS
+        if g.stats != before {
+            std.sys.Stdio.eprintln(
+                "${g.connections()} connections, ${g.stats.up - before.up} datagrams up, ${g.stats.down - before.down} down, ${g.stats.dropped - before.dropped} dropped",
+            )
+        }
+        before = g.stats
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { serve()?; 0 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("gateway: $path: $kind"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("gateway: SERVER must look like 127.0.0.1:7777"); 1 }
+        }
+    }
+}

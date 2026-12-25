@@ -1,0 +1,362 @@
+/// The bridge itself: one thread, one poller, and a UDP socket of its own for every browser, so
+/// the game server sees each browser as a separate address, like any other player.
+namespace gateway
+
+@derive(Copy)
+pub struct Config {
+    /// The game server's UDP address. Browsers can't choose it.
+    server: std.sys.SocketAddr,
+    /// Each player takes two file descriptors.
+    max_conns: u64 = 400,
+    /// The biggest datagram carried, either way.
+    max_datagram: u64 = 1200,
+    /// How many bytes may wait for a slow browser. Past it the oldest datagrams are dropped: a player
+    /// on a bad line should see the world as it is now, not as it was.
+    max_backlog: u64 = 8192,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Datagrams from browsers to the server, and from the server to browsers.
+    up: u64 = 0,
+    down: u64 = 0,
+    /// Datagrams dropped because a browser read too slowly or the server couldn't be reached.
+    dropped: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    /// Reading the HTTP request.
+    Asking,
+    Playing,
+    /// Hang up once `tx` is sent.
+    Ending,
+}
+
+priv linear struct Conn {
+    id: u64,
+    stage: Stage,
+    tcp: std.os.Fd,
+    /// Empty until the browser asks for a WebSocket, then exactly one.
+    udp: Vec<std.os.Fd>,
+    rx: std.bytes.Bytes,
+    /// On its way out. `sent` bytes of it are gone.
+    tx: std.bytes.Bytes,
+    sent: u64,
+    /// Whole frames that follow `tx`.
+    waiting: std.bytes.Bytes,
+    /// Whether the poller watches for room to write.
+    blocked: bool,
+    dead: bool,
+    deadline_ns: u64,
+}
+
+pub linear struct Gateway {
+    stats: Stats,
+    priv config: Config,
+    priv assets: Vec<Asset>,
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    priv conns: Vec<Conn>,
+    /// Connection id to index in `conns`. Ids are never reused, so a late event finds nobody.
+    priv by_id: Map<u64, u64>,
+    priv next_id: u64,
+    priv sweep_ns: u64,
+    priv packet: std.bytes.Bytes,
+}
+
+priv const SECOND: u64 = 1_000_000_000
+priv const ASK_NS: u64 = 10 * SECOND
+priv const IDLE_NS: u64 = 30 * SECOND
+priv const END_NS: u64 = 5 * SECOND
+priv const MAX_HEAD: u64 = 8192
+priv const READ_BYTES: u64 = 16384
+/// Datagrams handled for one browser before the next gets a turn.
+priv const BURST: u64 = 32
+
+/// Listens for browsers on TCP `addr`. Port 0 picks a free one; `port` tells which.
+pub fn Gateway.open(addr: std.sys.SocketAddr, config: Config, move assets: Vec<Asset>) -> Gateway
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    Gateway {
+        stats: Stats {}, config, assets: move assets, listener: move listener, poller: move poller,
+        events: [], conns: Vec.new_linear<Conn>(), by_id: Map.new(), next_id: 1, sweep_ns: 0,
+        packet: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Gateway.port(g: Gateway) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.local_port(g.listener)?
+}
+
+/// How many connections are open, of any kind.
+pub fn Gateway.connections(g: Gateway) -> u64 { g.conns.len_linear() }
+
+pub fn Gateway.close(move g: Gateway) needs { std.sys.Net, std.sys.Poll } {
+    let Gateway { listener, poller, conns, .. } = move g
+    conns.drain_with { move c => hang_up(move c) }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn hang_up(move c: Conn) needs { std.sys.Net } {
+    let Conn { tcp, udp, .. } = move c
+    udp.drain_with { move u => std.sys.Net.close_quiet(move u) }
+    std.sys.Net.close_quiet(move tcp)
+}
+
+/// Waits up to `wait_ns` for something to happen and deals with it. Call it in a loop.
+pub fn Gateway.step(mut g: Gateway, wait_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = std.sys.Poll.wait(mut g.poller, mut g.events, .Some(wait_ns))?
+    let now = std.sys.Clock.now()
+    for k in 0..g.events.len() {
+        let e = g.events[k]
+        if e.token.raw == 0 { g.accept(now); continue }
+        // Each connection owns two tokens: its id doubled is TCP, plus one is UDP.
+        let id = e.token.raw / 2
+        let .Some(i) = g.by_id.lookup(id) else { continue }
+        if e.token.raw % 2 == 1 {
+            g.read_server(i)
+        } else if e.readable || e.hangup {
+            g.read_browser(i, now)
+        }
+        g.flush(i)
+        if g.conns[i].dead { g.drop_conn(i) }
+    }
+    if now >= g.sweep_ns {
+        g.sweep_ns = now + SECOND
+        let i: u64 = 0
+        while i < g.conns.len_linear() {
+            if now > g.conns[i].deadline_ns { g.drop_conn(i) } else { i += 1 }
+        }
+    }
+}
+
+priv fn Gateway.accept(mut g: Gateway, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..BURST {
+        let taken = try { g.accept_one(now)?; true } catch { std.sys.IoError { .. } => false }
+        if !taken { return }
+    }
+}
+
+priv fn Gateway.accept_one(mut g: Gateway, now: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let tcp = std.sys.Net.accept_nonblocking(g.listener)?
+    errdefer std.sys.Net.close_quiet(move tcp)
+    if g.conns.len_linear() >= g.config.max_conns {
+        std.sys.Net.close_quiet(move tcp)
+        return
+    }
+    let id = g.next_id
+    std.sys.Poll.register_fd(mut g.poller, tcp.borrow(), std.sys.Token { raw: id * 2 }, std.sys.Interest.of(.Readable))?
+    g.next_id += 1
+    g.by_id.insert(id, g.conns.len_linear())
+    g.conns.push_linear(Conn {
+        id, stage: .Asking, tcp: move tcp, udp: Vec.new_linear<std.os.Fd>(),
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), waiting: std.bytes.Bytes.new(),
+        sent: 0, blocked: false, dead: false, deadline_ns: now + ASK_NS,
+    })
+}
+
+priv fn Gateway.drop_conn(mut g: Gateway, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let _ = g.by_id.remove(g.conns[i].id)
+    let _ = try {
+        std.sys.Poll.deregister_fd(mut g.poller, g.conns[i].tcp.borrow())?
+        for u in g.conns[i].udp { std.sys.Poll.deregister_fd(mut g.poller, u.borrow())? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let gone = try { g.conns.swap_remove(i)? } catch { std.NotFound { .. } => return }
+    hang_up(move gone)
+    if i < g.conns.len_linear() { g.by_id.insert(g.conns[i].id, i) }
+}
+
+priv fn Conn.read(mut c: Conn) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.recv_upto(c.tcp, mut c.rx, READ_BYTES)?
+}
+
+/// Reads what the browser sent. An error or the end of the stream marks the connection dead.
+priv fn Gateway.read_browser(mut g: Gateway, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let n = try { g.conns[i].read()? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.WouldBlock { return }
+            0
+        }
+    }
+    if n == 0 { g.conns[i].dead = true; return }
+    if g.conns[i].stage == .Asking { g.answer(i, now) }
+    if g.conns[i].stage == .Playing { g.forward(i, now) }
+    if g.conns[i].stage == .Ending { g.conns[i].rx.clear() }
+}
+
+priv fn Gateway.end(mut g: Gateway, i: u64, now: u64) {
+    g.conns[i].stage = .Ending
+    g.conns[i].deadline_ns = now + END_NS
+}
+
+priv fn Gateway.answer(mut g: Gateway, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let have = g.conns[i].rx.len()
+    let blank = std.bytes.find(g.conns[i].rx, 0, have, b"\r\n\r\n")
+    if blank == have {
+        if have > MAX_HEAD {
+            push_response(mut g.conns[i].tx, "431 Request Header Fields Too Large", "text/plain", b"")
+            g.end(i, now)
+        }
+        return
+    }
+    let parsed = parse_request(g.conns[i].rx.view_range(0, blank + 4))
+    g.conns[i].rx.consume(blank + 4)
+    let .Some(r) = parsed else {
+        push_response(mut g.conns[i].tx, "400 Bad Request", "text/plain", b"Bad request\n")
+        g.end(i, now)
+        return
+    }
+    if r.method != "GET" {
+        push_response(mut g.conns[i].tx, "405 Method Not Allowed", "text/plain", b"Only GET works here\n")
+    } else if r.path == "/ws" {
+        if r.socket_key is .Some(key) {
+            if g.open_udp(i) {
+                push_upgrade(mut g.conns[i].tx, key)
+                g.conns[i].stage = .Playing
+                g.conns[i].deadline_ns = now + IDLE_NS
+                return
+            }
+            push_response(mut g.conns[i].tx, "503 Service Unavailable", "text/plain", b"No socket to spare\n")
+        } else {
+            push_response(mut g.conns[i].tx, "426 Upgrade Required", "text/plain", b"This is a WebSocket\n")
+        }
+    } else {
+        let path: view str = if r.path == "/" { "/index.html" } else { r.path }
+        if g.assets.find_index({ a => a.path == path }) is .Some(k) {
+            push_response(mut g.conns[i].tx, "200 OK", g.assets[k].mime, g.assets[k].body)
+        } else {
+            push_response(mut g.conns[i].tx, "404 Not Found", "text/plain", b"Not found\n")
+        }
+    }
+    g.end(i, now)
+}
+
+priv fn Gateway.open_udp(mut g: Gateway, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    try {
+        let u = std.sys.Net.socket(g.config.server.family(), .Datagram)?
+        errdefer std.sys.Net.close_quiet(move u)
+        std.sys.Net.set_nonblocking(u, true)?
+        let token = std.sys.Token { raw: g.conns[i].id * 2 + 1 }
+        std.sys.Poll.register_fd(mut g.poller, u.borrow(), token, std.sys.Interest.of(.Readable))?
+        g.conns[i].udp.push_linear(move u)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Sends every whole message in `rx` to the server.
+priv fn Gateway.forward(mut g: Gateway, i: u64, now: u64) needs { std.sys.Net } {
+    let at: u64 = 0
+    while true {
+        match read_frame(mut g.conns[i].rx, at, g.config.max_datagram) {
+            .Partial => break,
+            .Bad { code } => {
+                push_close(mut g.conns[i].waiting, code)
+                g.end(i, now)
+                return
+            }
+            .Whole { opcode, from, to } => {
+                at = to
+                g.conns[i].deadline_ns = now + IDLE_NS
+                if opcode == BINARY {
+                    let sent = send_on(g.conns[i].udp, g.config.server, g.conns[i].rx.view_range(from, to))
+                    if sent { g.stats.up += 1 } else { g.stats.dropped += 1 }
+                } else if opcode == PING {
+                    g.packet.clear()
+                    g.packet.push_bytes(g.conns[i].rx.view_range(from, to))
+                    g.queue(i, PONG)
+                } else if opcode != PONG {
+                    push_close(mut g.conns[i].waiting, if opcode == CLOSE { 1000 } else { UNSUPPORTED })
+                    g.end(i, now)
+                    return
+                }
+            }
+        }
+    }
+    g.conns[i].rx.consume(at)
+}
+
+/// Reads the next datagram into `g.packet`, and answers who sent it.
+priv fn Gateway.receive(mut g: Gateway, i: u64) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    g.packet.clear()
+    receive_on(g.conns[i].udp, mut g.packet)
+}
+
+/// Its own function, like `send_on`, because Blood 0.0.23 refuses `udp[0]` of a list inside a `Conn`
+/// as an argument.
+priv fn receive_on(udp: [std.os.Fd], mut into: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    try { .Some(std.sys.Net.recv_from(udp[0], mut into, 2048)?.addr) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn send_on(udp: [std.os.Fd], to: std.sys.SocketAddr, datagram: [u8]) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send_to(udp[0], to, datagram)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Passes on what the server sent.
+priv fn Gateway.read_server(mut g: Gateway, i: u64) needs { std.sys.Net } {
+    for _ in 0..BURST {
+        let from = g.receive(i)
+        if from is .None { return }
+        // Anyone can send to this socket; only the game server is heard.
+        if from == .Some(g.config.server) && g.conns[i].stage == .Playing {
+            if g.packet.len() <= g.config.max_datagram {
+                g.queue(i, BINARY)
+                g.stats.down += 1
+            } else {
+                g.stats.dropped += 1
+            }
+        }
+    }
+}
+
+/// Queues `g.packet` for the browser, dropping the oldest frames if too much is waiting already.
+priv fn Gateway.queue(mut g: Gateway, i: u64, opcode: u8) {
+    push_frame(mut g.conns[i].waiting, opcode, g.packet)
+    let have = g.conns[i].waiting.len()
+    let drop: u64 = 0
+    while have - drop > g.config.max_backlog {
+        drop += sent_frame_bytes(g.conns[i].waiting, drop)
+        g.stats.dropped += 1
+    }
+    g.conns[i].waiting.consume(drop)
+}
+
+/// Writes as much as the browser will take now.
+priv fn Gateway.flush(mut g: Gateway, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let full = false
+    while true {
+        if g.conns[i].sent == g.conns[i].tx.len() {
+            // Swapping the two buffers keeps both allocations.
+            g.conns[i].tx.clear()
+            g.conns[i].sent = 0
+            if g.conns[i].waiting.is_empty() { break }
+            let empty = std.mem.take(mut g.conns[i].tx)
+            g.conns[i].tx = std.mem.replace(mut g.conns[i].waiting, move empty)
+        }
+        let n = try { std.sys.Net.send_from(g.conns[i].tcp, g.conns[i].tx, g.conns[i].sent)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock { full = true } else { g.conns[i].dead = true }
+                break
+            }
+        }
+        g.conns[i].sent += n
+    }
+    if g.conns[i].dead { return }
+    if !full && g.conns[i].stage == .Ending { g.conns[i].dead = true; return }
+    if full == g.conns[i].blocked { return }
+    let want = std.sys.Interest.of(.Readable)
+    if full { want = want.with(.Writable) }
+    let token = std.sys.Token { raw: g.conns[i].id * 2 }
+    let changed = try {
+        std.sys.Poll.modify_fd(mut g.poller, g.conns[i].tcp.borrow(), token, want)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if changed { g.conns[i].blocked = full } else { g.conns[i].dead = true }
+}

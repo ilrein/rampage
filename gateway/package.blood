@@ -1,0 +1,9 @@
+/// `gateway`: lets browsers play. It serves the web client's files and carries each WebSocket
+/// message to the game server as one UDP datagram, and back. It never looks inside them.
+Package {
+    name: "gateway"
+    version: "0.1.0"
+    entry: "gateway.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    test_caps: [.Clock, .Net, .Random, .Scheduler]
+}
