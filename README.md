@@ -149,15 +149,16 @@ and chat on. 100% means one full core.
 
 | Players | Field | Server CPU | Sent per player | Ticks a second |
 |---|---|---|---|---|
-| 1,000 | 1 km × 1 km | 14% | 10 kbit/s | 20 |
-| 3,000 | 1 km × 1 km | 41% | 15 kbit/s | 20 |
+| 1,000 | 1 km × 1 km | 16% | 10 kbit/s | 20 |
+| 3,000 | 1 km × 1 km | 47% | 15 kbit/s | 20 |
 | 1,000 | 100 m × 100 m | 72% | 160 kbit/s | 20 |
-| 2,000 | 100 m × 100 m | 188% | 180 kbit/s | 20 |
-| 3,000 | 100 m × 100 m | 293% | 175 kbit/s | 20 |
-| 4,000 | 60 m × 60 m | 303% | 120 kbit/s | 10, in slow motion |
+| 2,000 | 100 m × 100 m | 204% | 180 kbit/s | 20 |
+| 3,000 | 100 m × 100 m | 298% | 175 kbit/s | 20 |
+| 4,000 | 60 m × 60 m | 293% | 110 kbit/s | 10, in slow motion |
 
 These are single 8-second runs over loopback, not the internet. The bots compete with the
-server for the same cores. In two runs of the last row, 1% and 6% of them weren't in the game at the end.
+server for the same cores. In three runs of the last row, between none and 6%
+of them weren't in the game at the end.
 
 ## What's next
 
