@@ -1,0 +1,90 @@
+/// Just enough HTTP/1.1 to hand over the web client's files and to start a WebSocket.
+namespace gateway
+
+/// A file of the web client, read once at start.
+pub struct Asset {
+    /// The request path it answers, such as `/client.js`.
+    path: str,
+    mime: str,
+    body: Vec<u8>,
+}
+
+pub struct Request {
+    method: str,
+    path: str,
+    /// The browser's key, when it asked for a WebSocket properly.
+    socket_key: Option<Vec<u8>>,
+}
+
+pub fn mime_of(name: str) -> str {
+    if name.ends_with(".html") { "text/html; charset=utf-8" }
+    else if name.ends_with(".js") { "text/javascript; charset=utf-8" }
+    else if name.ends_with(".css") { "text/css; charset=utf-8" }
+    else if name.ends_with(".svg") { "image/svg+xml" }
+    else if name.ends_with(".png") { "image/png" }
+    else { "application/octet-stream" }
+}
+
+/// Whether the comma-separated header `value` lists `word`.
+priv fn lists(value: [u8], word: str) -> bool {
+    let at: u64 = 0
+    while at <= value.len() {
+        let end = std.bytes.find_byte(value, at, value.len(), ',')
+        let item = std.bytes.trim_ascii(value[at..end])
+        if std.bytes.eq_ignore_ascii_case(item, 0, item.len(), word) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Reads a request's head, blank line included. `None` when it isn't HTTP/1.1.
+pub fn parse_request(head: [u8]) -> Option<Request> {
+    if head.len() == 0 { return .None }
+    let at: u64 = 0
+    let line = head[..std.bytes.next_line(head, mut at)]
+    let a = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if a == line.len() { return .None }
+    let z = std.bytes.find_byte(line, a + 1, line.len(), ' ')
+    if z == line.len() || !std.bytes.eq(line[z + 1..], b"HTTP/1.1") { return .None }
+    let query = std.bytes.find_byte(line, a + 1, z, '?')
+    let method = std.text.from_utf8_lossy(line[..a])
+    let path = std.text.from_utf8_lossy(line[a + 1..query])
+
+    let upgrade = false
+    let connection = false
+    let version = false
+    let key: Option<Vec<u8>> = .None
+    while at < head.len() {
+        let start = at
+        let end = std.bytes.next_line(head, mut at)
+        let h = head[start..end]
+        let colon = std.bytes.find_byte(h, 0, h.len(), ':')
+        if colon == h.len() { continue }
+        let value = std.bytes.trim_ascii(h[colon + 1..])
+        if std.bytes.eq_ignore_ascii_case(h, 0, colon, "upgrade") {
+            if lists(value, "websocket") { upgrade = true }
+        } else if std.bytes.eq_ignore_ascii_case(h, 0, colon, "connection") {
+            if lists(value, "upgrade") { connection = true }
+        } else if std.bytes.eq_ignore_ascii_case(h, 0, colon, "sec-websocket-version") {
+            version = std.bytes.eq(value, b"13")
+        } else if std.bytes.eq_ignore_ascii_case(h, 0, colon, "sec-websocket-key") {
+            // Sixteen random bytes in base64.
+            if value.len() == 24 { key = .Some(value.to_vec()) }
+        }
+    }
+    if !(upgrade && connection && version) { key = .None }
+    .Some(Request { method, path, socket_key: move key })
+}
+
+pub fn push_response(mut out: std.bytes.Bytes, status: str, mime: str, body: [u8]) {
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $mime\r\nContent-Length: ${body.len()}\r\n")
+    out.push_str("Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n")
+    out.push_str("Content-Security-Policy: default-src 'self'\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_bytes(body)
+}
+
+pub fn push_upgrade(mut out: std.bytes.Bytes, key: [u8]) {
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Accept: ${accept_key(key)}\r\n\r\n")
+}

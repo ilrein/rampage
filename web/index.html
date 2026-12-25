@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Rampage arena</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="game.js"></script>
+</head>
+<body>
+<canvas id="field" aria-label="The arena, seen from above"></canvas>
+
+<section id="vitals" hidden>
+  <div id="health" role="meter" aria-label="Health" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+  <p><b id="hp">100</b> health</p>
+  <p id="place"></p>
+</section>
+
+<p id="line" hidden></p>
+<p id="toast" role="status"></p>
+
+<section id="cover">
+  <h1>Rampage</h1>
+  <p id="status">Connecting…</p>
+</section>
+
+<p id="keys" hidden><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move <kbd class="wide">Space</kbd> attack</p>
+<div id="stick" hidden><i></i></div>
+<button id="strike" hidden>Attack</button>
+</body>
+</html>

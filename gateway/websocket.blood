@@ -1,0 +1,81 @@
+/// The part of WebSocket (RFC 6455) that carrying datagrams needs. Browsers send small messages
+/// in one piece, so a fragmented message is refused rather than put back together.
+namespace gateway
+
+pub const BINARY: u8 = 2
+pub const CLOSE: u8 = 8
+pub const PING: u8 = 9
+pub const PONG: u8 = 10
+
+/// Close codes from RFC 6455, section 7.4.1.
+pub const PROTOCOL_ERROR: u16 = 1002
+pub const UNSUPPORTED: u16 = 1003
+pub const TOO_BIG: u16 = 1009
+
+@derive(Copy, Eq, Show)
+pub enum Frame {
+    /// The rest of the frame hasn't arrived.
+    Partial,
+    /// Unmasked payload at `from..to`; the next frame starts at `to`.
+    Whole { opcode: u8, from: u64, to: u64 },
+    /// Hang up with this close code.
+    Bad { code: u16 },
+}
+
+/// The `Sec-WebSocket-Accept` that proves we understood the browser's `key`.
+pub fn accept_key(key: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(key)
+    b.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    std.enc.base64_str(std.crypto.sha1(b), .Standard)
+}
+
+/// Reads the frame a browser sent at `at`, and unmasks its payload in place.
+pub fn read_frame(mut b: std.bytes.Bytes, at: u64, max: u64) -> Frame requires at <= b.len() {
+    let left = b.len() - at
+    if left < 2 { return .Partial }
+    let first = b.byte(at)
+    let second = b.byte(at + 1)
+    let opcode = first & 15
+    // Reserved bits stay clear, and everything a browser sends is masked.
+    if first & 0x70 != 0 || second & 0x80 == 0 { return .Bad { code: PROTOCOL_ERROR } }
+    if first & 0x80 == 0 || opcode < BINARY { return .Bad { code: UNSUPPORTED } }
+    let n = (second & 127).to_u64()
+    let mask = at + 2
+    if opcode >= CLOSE && n > 125 { return .Bad { code: PROTOCOL_ERROR } }
+    if n == 127 { return .Bad { code: TOO_BIG } }
+    if n == 126 {
+        if left < 4 { return .Partial }
+        n = std.bytes.load_u16_be(b, at + 2).to_u64()
+        mask = at + 4
+    }
+    if n > max { return .Bad { code: TOO_BIG } }
+    let from = mask + 4
+    if b.len() < from + n { return .Partial }
+    for i in 0..n { b.set(from + i, b.byte(from + i) ^ b.byte(mask + i % 4)) }
+    .Whole { opcode, from, to: from + n }
+}
+
+/// Appends one unmasked frame, as a server sends it.
+pub fn push_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) requires payload.len() < 65536 {
+    out.push_byte(0x80 | opcode)
+    if payload.len() < 126 {
+        out.push_byte(payload.len().to_u8())
+    } else {
+        out.push_byte(126)
+        out.push_u16_be(payload.len().to_u16())
+    }
+    out.push_bytes(payload)
+}
+
+pub fn push_close(mut out: std.bytes.Bytes, code: u16) {
+    out.push_byte(0x80 | CLOSE)
+    out.push_byte(2)
+    out.push_u16_be(code)
+}
+
+/// The size of the frame that `push_frame` wrote at `at`, header included.
+pub fn sent_frame_bytes(b: std.bytes.Bytes, at: u64) -> u64 requires at + 2 <= b.len() {
+    let n = b.byte(at + 1).to_u64()
+    if n < 126 { n + 2 } else { std.bytes.load_u16_be(b, at + 2).to_u64() + 4 }
+}

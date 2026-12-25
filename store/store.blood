@@ -20,9 +20,9 @@ pub struct Saved {
 @derive(Copy, Eq, Show)
 pub struct Stale { character: u64 }
 
-/// The store didn't answer. A save may or may not have been written, so load again to find out.
-@derive(Copy, Eq, Show)
-pub struct Unavailable {}
+/// The store didn't answer. A save may or may not have been written, so save it again to find out.
+@derive(Eq, Show)
+pub struct Unavailable { why: str = "" }
 
 pub service Store {
     /// The newest record, or `None` for a character that was never saved.
@@ -31,5 +31,23 @@ pub service Store {
     /// Writes every record in `batch`, or none of them, so what two characters trade is saved for both
     /// or for neither. The versions must match exactly. A server that lost a character while it
     /// stalled then can't overwrite the new owner's record, however far its own count has run.
+    ///
+    /// Repeating a save is harmless: if every record is already stored just as it is in `batch`, this
+    /// succeeds. So after `Unavailable`, save the same batch again.
     fn save(batch: [Save]) fails { Stale, Unavailable }
+}
+
+/// Where in `batch` the last record of each character is: what's stored once the batch is written.
+priv fn last_of_each(batch: [Save]) -> Vec<u64> {
+    let last: Map<u64, u64> = Map.new()
+    for i in 0..batch.len() { last.insert(batch[i].character, i) }
+    let out: Vec<u64> = []
+    for i in 0..batch.len() {
+        if last.lookup(batch[i].character) == .Some(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn is_stored(s: Save, found: Option<Saved>) -> bool {
+    match found { .Some(r) => r.version == s.version && r.data == s.data, .None => false }
 }

@@ -1,0 +1,122 @@
+namespace rampage.tests
+
+priv const KEY: [u8; 32] = [7; 32]
+
+priv fn sealed_from(mut s: rampage.Sealer, plain: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    assert s.seal(plain, mut out)
+    out.into_vec()
+}
+
+test "a sealed message arrives intact and hidden" (seed: u64, mut t: std.Tape) {
+    let s = rampage.Sealer.new(KEY, 99)
+    let o = rampage.Opener.new(KEY, 99)
+    let out = std.bytes.Bytes.new()
+    for i in 0..4u32 {
+        let plain: Vec<u8> = []
+        for _ in 0..t.pick(300) { plain.push(t.draw<u8>()) }
+        let d = sealed_from(mut s, plain)
+        assert d.len() == plain.len() + rampage.SEAL_OVERHEAD
+        assert rampage.sealed_session(d) == .Some(99)
+        assert o.open(d, mut out) == .Some(rampage.Opened { seq: i + 1, newest: true })
+        assert std.bytes.cmp(out, plain) == .Equal
+    }
+}
+
+test "changing any byte, the length, the key or the session is refused" {
+    let s = rampage.Sealer.new(KEY, 5)
+    let d = sealed_from(mut s, b"pay 10 gold")
+    let o = rampage.Opener.new(KEY, 5)
+    let out = std.bytes.Bytes.new()
+    for i in 0..d.len() {
+        let bad = d.clone()
+        bad[i] = bad[i] ^ 1
+        assert o.open(bad, mut out) == .None
+        assert out.is_empty()
+        assert o.open(d[0..i], mut out) == .None
+    }
+    let other_key = rampage.Opener.new([8; 32], 5)
+    let other_session = rampage.Opener.new(KEY, 6)
+    assert other_key.open(d, mut out) == .None && other_session.open(d, mut out) == .None
+    // None of that may have used up the real packet, including the forgeries with a later number.
+    assert o.open(d, mut out) == .Some(rampage.Opened { seq: 1, newest: true })
+}
+
+test "each packet opens once, in any order, within the window" (seed: u64, mut t: std.Tape) {
+    let s = rampage.Sealer.new(KEY, 1)
+    let packets: Vec<Vec<u8>> = []
+    for _ in 0..700 { packets.push(sealed_from(mut s, b"x")) }
+    let o = rampage.Opener.new(KEY, 1)
+    let out = std.bytes.Bytes.new()
+    // The model: a plain list of what has arrived.
+    let had = Vec.filled<bool>(701, false)
+    let newest: u64 = 0
+    for _ in 0..250 {
+        // Mostly near the newest, sometimes a jump anywhere.
+        let seq = if t.pick(4) == 0 { 1 + t.pick(700) } else {
+            std.num.clamp(newest + t.pick(90), 41, 740) - 40
+        }
+        let expect = !had[seq] && (seq > newest || newest - seq <= rampage.REPLAY_WINDOW.to_u64())
+        let got = o.open(packets[seq - 1], mut out)
+        assert got.is_some() == expect
+        if got is .Some(p) { assert p.newest == (seq > newest) && p.seq.to_u64() == seq }
+        if expect { had[seq] = true }
+        if expect && seq > newest { newest = seq }
+    }
+}
+
+test "the replay window ends exactly where it says" {
+    let s = rampage.Sealer.new(KEY, 1)
+    let packets: Vec<Vec<u8>> = []
+    for _ in 0..600 { packets.push(sealed_from(mut s, b"")) }
+    let out = std.bytes.Bytes.new()
+    // Every position of the newest packet within its block.
+    for newest in 512..576u64 {
+        let o = rampage.Opener.new(KEY, 1)
+        assert o.open(packets[newest - 1], mut out).is_some()
+        assert o.open(packets[newest - 1 - 448], mut out) == .Some(
+            rampage.Opened { seq: (newest - 448).to_u32(), newest: false },
+        )
+        assert o.open(packets[newest - 1 - 448], mut out) == .None
+        assert o.open(packets[newest - 1 - 449], mut out) == .None
+    }
+}
+
+test "no bytes from the network can trap the opener" (seed: u64, mut t: std.Tape) {
+    let o = rampage.Opener.new(KEY, 0)
+    let out = std.bytes.Bytes.new()
+    let d: Vec<u8> = [rampage.SEALED_TAG]
+    // Session 0, so that some get as far as the decryption.
+    for _ in 0..8 { d.push(0) }
+    for _ in 0..t.pick(60) { d.push(t.draw<u8>()) }
+    assert o.open(d, mut out) == .None
+}
+
+/// Once `sealed` and `out` have grown, a packet costs no allocation.
+@budget(max_heap_allocs: 0)
+priv fn exchange(mut s: rampage.Sealer, mut o: rampage.Opener, plain: [u8], mut sealed: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
+    s.seal(plain, mut sealed) && o.open(sealed, mut out).is_some()
+}
+
+test "sealing and opening reuse their buffers" {
+    let s = rampage.Sealer.new(KEY, 1)
+    let o = rampage.Opener.new(KEY, 1)
+    let plain: [u8; 1171] = [3; 1171]
+    let sealed = std.bytes.Bytes.with_capacity(2048)
+    let out = std.bytes.Bytes.with_capacity(2048)
+    for _ in 0..50 { assert exchange(mut s, mut o, plain, mut sealed, mut out) }
+    assert sealed.len() == rampage.MAX_DATAGRAM
+}
+
+namespace rampage
+
+test "a sealer stops before a sequence number could repeat" {
+    let key: [u8; 32] = [7; 32]
+    let s = Sealer { key, session: 1, last: std.u32.MAX - 1 }
+    let o = Opener.new(key, 1)
+    let d = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    assert s.seal(b"last", mut d)
+    assert o.open(d, mut out) == .Some(Opened { seq: std.u32.MAX, newest: true })
+    assert !s.seal(b"one more", mut d) && d.is_empty()
+}

@@ -1,0 +1,131 @@
+/// Encrypted packets, once `SessionKeys.derive` has given both ends the same keys.
+///
+/// One sealed packet: tag byte 32, session id (u64), sequence number (u32), ciphertext, 16-byte
+/// authentication tag. The first 13 bytes are readable but can't be changed. The session id, not the
+/// sender's address, says whose packet it is.
+///
+/// ChaCha20-Poly1305 with the sequence number as the nonce, as in the netcode standard: it is
+/// constant-time on every CPU without special instructions. Each direction has its own key, so a
+/// packet can't be reflected back at its sender.
+///
+/// SECURITY: this rests on Blood's `std.crypto`, which is pre-alpha and has had no independent audit.
+/// See ticket.blood.
+namespace rampage
+
+/// The first byte of every sealed packet; the handshake's messages use other tags.
+pub const SEALED_TAG: u8 = 32
+/// What sealing adds to a message.
+pub const SEAL_OVERHEAD: u64 = 29
+priv const SEAL_HEAD: u64 = 13
+/// Eight 64-packet blocks remember what has arrived. The newest one is partly used, so a packet up to
+/// 448 behind the newest is always judged exactly, and anything older is refused.
+priv const REPLAY_BLOCKS: u32 = 8
+pub const REPLAY_WINDOW: u32 = 448
+
+/// The sending half of one connection in one direction. Never build two from the same key: they would
+/// repeat sequence numbers, which gives the encryption away.
+pub struct Sealer {
+    priv key: [u8; 32],
+    priv session: u64,
+    /// The last sequence number used. The first packet is 1.
+    priv last: u32,
+}
+
+/// The receiving half of one connection in one direction.
+pub struct Opener {
+    priv key: [u8; 32],
+    priv session: u64,
+    priv newest: u32,
+    priv seen: [u64; 8],
+}
+
+@derive(Copy, Eq, Show)
+pub struct Opened {
+    seq: u32,
+    /// No later packet has arrived. Follow a player to a new address only when this is set, so that a
+    /// delayed packet can't move them back.
+    newest: bool,
+}
+
+pub fn Sealer.new(key: [u8; 32], session: u64) -> Sealer {
+    Sealer { key, session, last: 0 }
+}
+
+pub fn Opener.new(key: [u8; 32], session: u64) -> Opener {
+    Opener { key, session, newest: 0, seen: [0; 8] }
+}
+
+priv fn nonce_for(seq: u32) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..4u64 { nonce[4 + i] = (seq >> (8 * i).to_u32()).to_u8() }
+    nonce
+}
+
+/// Replaces `out` with `plain`, sealed. `false`, with `out` empty, once all 2^32 - 1 sequence numbers
+/// are used (after years at 20 packets a second): the player must then log in again.
+pub fn Sealer.seal(mut s: Sealer, plain: [u8], mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    if s.last == std.u32.MAX { return false }
+    s.last += 1
+    let head: [u8; 13] = [0; 13]
+    head[0] = SEALED_TAG
+    for i in 0..8u64 { head[1 + i] = (s.session >> (8 * i)).to_u8() }
+    for i in 0..4u64 { head[9 + i] = (s.last >> (8 * i).to_u32()).to_u8() }
+    out.push_bytes(head)
+    let ok = try {
+        std.crypto.chacha20_poly1305_seal(s.key, nonce_for(s.last), head, plain, mut out)?
+        true
+    } catch { std.crypto.AeadSealError.InputTooLong => false }
+    if !ok { out.clear() }
+    ok
+}
+
+/// Which session a packet claims to belong to, to find its `Opener`. Only `open` proves the claim.
+pub fn sealed_session(d: [u8]) -> Option<u64> {
+    if d.len() < SEAL_OVERHEAD || d[0] != SEALED_TAG { return .None }
+    .Some(std.bytes.load_u64_le(d, 1))
+}
+
+/// Replaces `out` with the message inside `d`. `None`, with `out` empty and nothing remembered, if the
+/// packet is forged, altered, for another session, seen before or too old.
+pub fn Opener.open(mut o: Opener, d: [u8], mut out: std.bytes.Bytes) -> Option<Opened> {
+    out.clear()
+    if sealed_session(d) != .Some(o.session) { return .None }
+    let seq = std.bytes.load_u32_le(d, 9)
+    if !o.fresh(seq) { return .None }
+    let ok = try {
+        std.crypto.chacha20_poly1305_open(
+            o.key, nonce_for(seq), d[0..SEAL_HEAD], d[SEAL_HEAD..d.len()], mut out,
+        )?
+        true
+    } catch { std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => false }
+    if !ok {
+        out.clear()
+        return .None
+    }
+    // Only now: a forged packet must not be able to move the window.
+    let newest = seq > o.newest
+    o.remember(seq)
+    .Some(Opened { seq, newest })
+}
+
+priv fn Opener.fresh(o: Opener, seq: u32) -> bool {
+    if seq == 0 { return false }
+    if seq > o.newest { return true }
+    if o.newest - seq > REPLAY_WINDOW { return false }
+    let bit = (o.seen[(seq / 64 % REPLAY_BLOCKS).to_u64()] >> (seq % 64).to_u64()) & 1
+    bit == 0
+}
+
+/// The blocks form a ring, as in RFC 6479: moving on clears the blocks that are entered, so nothing
+/// has to be shifted.
+priv fn Opener.remember(mut o: Opener, seq: u32) {
+    let block = seq / 64
+    if seq > o.newest {
+        let entered = std.num.min(block - o.newest / 64, REPLAY_BLOCKS)
+        for i in 0..entered { o.seen[((block - i) % REPLAY_BLOCKS).to_u64()] = 0 }
+        o.newest = seq
+    }
+    let at = (block % REPLAY_BLOCKS).to_u64()
+    o.seen[at] = o.seen[at] | (1u64 << (seq % 64).to_u64())
+}

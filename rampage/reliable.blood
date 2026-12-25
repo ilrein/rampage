@@ -1,0 +1,401 @@
+/// Messages that must arrive: chat, trades, loot, quest steps. An `Outbox` keeps each message and
+/// sends it again until the other side's `Inbox` acknowledges it; the `Inbox` hands every message
+/// over exactly once and in order. There are no sockets or clocks here: the caller carries the
+/// bytes and passes the time in, so sections can share a datagram with anything else.
+///
+/// The promise holds for as long as both ends keep their state, which is one session. A message
+/// that must survive a crash or a logout has to be in the database before it is sent.
+///
+/// A section starts with no tag and doesn't say how long it is; `read` answers where it ended.
+/// - Messages: count u8, then per message lane u8, sequence number u32, length u16, body.
+/// - Acknowledgements: a bit per lane u8, then per set bit next expected u32, received beyond it u32.
+namespace rampage
+
+/// Order is kept within a lane and not between lanes, so a lost chat line can't hold up loot.
+/// What each lane carries is the game's choice.
+pub const LANES: u64 = 4
+/// The longest body. Whatever is longer has to be split by the caller.
+pub const MAX_MESSAGE: u64 = 1000
+/// The largest section of acknowledgements.
+pub const MAX_ACKS: u64 = 33
+priv const MESSAGE_HEADER: u64 = 7
+/// What a section with one message of `MAX_MESSAGE` bytes takes. A message that is bigger than
+/// every budget it gets never leaves, so offer this much regularly.
+pub const FULL_SECTION: u64 = 1008
+/// How far past the oldest missing message a lane may run: the bits in an acknowledgement.
+priv const WINDOW: u64 = 32
+/// The most an `Outbox` stores per lane, headers included.
+priv const MAX_QUEUED: u64 = 32_768
+/// The most an `Inbox` stores of messages that are ahead of their turn. A peer that leaves gaps
+/// on purpose can't make it hold more than this and one message per lane.
+priv const MAX_HELD: u64 = 16_384
+
+priv const FIRST_RESEND_NS: u64 = 300_000_000
+priv const MIN_RESEND_NS: u64 = 100_000_000
+priv const MAX_RESEND_NS: u64 = 2_000_000_000
+
+priv struct Pending {
+    seq: u32,
+    body: Vec<u8>,
+    /// When it last left, and how often it has.
+    sent_ns: u64,
+    sends: u32,
+    acked: bool,
+}
+
+priv struct OutLane {
+    /// From the oldest unacknowledged message on, without gaps in the sequence numbers.
+    queue: Vec<Pending>,
+    /// Bytes in `queue`, headers included.
+    queued: u64,
+    /// The number the next new message gets.
+    next: u32,
+    /// One past the newest message that has ever left.
+    sent: u32,
+    /// Where `write` is in `queue`.
+    scan: u64,
+}
+
+pub struct Outbox {
+    priv lanes: Vec<OutLane>,
+    /// The lane that `write` serves first; it moves on so that no lane starves.
+    priv turn: u64,
+    /// Smoothed round trip and its variation, as in TCP (RFC 6298). Zero until the first sample.
+    priv rtt_ns: u64,
+    priv rtt_var_ns: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Queued {
+    Yes,
+    /// Longer than `MAX_MESSAGE`.
+    TooLong,
+    /// The peer isn't acknowledging this lane fast enough. Nothing can be dropped here without
+    /// breaking the promise, so the usual answer is to end the session.
+    Full,
+}
+
+/// Both ends must pass the same `first`, the number the lanes start counting from. Take it from
+/// something that is new for each session: late packets of an old session then miss the window.
+pub fn Outbox.new(first: u32) -> Outbox {
+    let lanes = Vec.with_capacity<OutLane>(LANES)
+    for _ in 0..LANES { lanes.push(OutLane { queue: [], queued: 0, next: first, sent: first, scan: 0 }) }
+    Outbox { lanes: move lanes, turn: 0, rtt_ns: 0, rtt_var_ns: 0 }
+}
+
+/// Queues a copy of `body`. It leaves with a later `write`.
+pub fn Outbox.send(mut o: Outbox, lane: u64, body: [u8]) -> Queued requires lane < LANES {
+    if body.len() > MAX_MESSAGE { return .TooLong }
+    let size = MESSAGE_HEADER + body.len()
+    if o.lanes[lane].queued + size > MAX_QUEUED { return .Full }
+    o.lanes[lane].queued += size
+    let copy = Vec.with_capacity<u8>(body.len())
+    copy.push_bytes(body)
+    let seq = o.lanes[lane].next
+    o.lanes[lane].queue.push(Pending { seq, body: move copy, sent_ns: 0, sends: 0, acked: false })
+    o.lanes[lane].next = seq.wrapping_add(1)
+    .Yes
+}
+
+/// How many messages the peer hasn't acknowledged yet, sent or not.
+pub fn Outbox.waiting(o: Outbox) -> u64 {
+    let n: u64 = 0
+    for l in o.lanes {
+        for p in l.queue { if !p.acked { n += 1 } }
+    }
+    n
+}
+
+/// The smoothed round trip to the peer, or zero before the first acknowledgement.
+pub fn Outbox.round_trip_ns(o: Outbox) -> u64 { o.rtt_ns }
+
+priv fn resend_after(rtt_ns: u64, var_ns: u64, sends: u32) -> u64 {
+    let base = if rtt_ns == 0 { FIRST_RESEND_NS } else { std.num.clamp(rtt_ns + 4 * var_ns, MIN_RESEND_NS, MAX_RESEND_NS) }
+    // Doubling keeps a congested link from being buried in copies.
+    let doublings = std.num.min(sends - 1, 5).to_u64()
+    std.num.min(base << doublings, MAX_RESEND_NS)
+}
+
+priv fn Outbox.is_due(o: Outbox, lane: u64, at: u64, now_ns: u64) -> bool {
+    let p: view Pending = o.lanes[lane].queue[at]
+    if p.acked { return false }
+    if p.sends == 0 { return true }
+    now_ns >= p.sent_ns && now_ns - p.sent_ns >= resend_after(o.rtt_ns, o.rtt_var_ns, p.sends)
+}
+
+/// Appends one section with the messages that are due, new or unacknowledged for too long, in at
+/// most `budget` bytes. Answers how many bytes it added; zero means there is no section.
+pub fn Outbox.write(mut o: Outbox, now_ns: u64, budget: u64, mut out: std.bytes.Bytes) -> u64 {
+    let start = out.len()
+    for l in 0..LANES { o.lanes[l].scan = 0 }
+    let count: u64 = 0
+    let first = o.turn
+    o.turn = (first + 1) % LANES
+    // One message per lane in turn, until a whole round adds nothing.
+    let before: u64 = 1
+    while before != count {
+        before = count
+        for k in 0..LANES {
+            let l = (first + k) % LANES
+            let end = std.num.min(o.lanes[l].queue.len(), WINDOW)
+            while o.lanes[l].scan < end && !o.is_due(l, o.lanes[l].scan, now_ns) { o.lanes[l].scan += 1 }
+            let at = o.lanes[l].scan
+            if at >= end || count == 255 { continue }
+            let size = MESSAGE_HEADER + o.lanes[l].queue[at].body.len()
+            let used = std.num.max(out.len() - start, 1)
+            // The lane waits here: letting smaller messages pass would starve a big one.
+            if used + size > budget { continue }
+            if count == 0 { out.push_byte(0) }
+            let seq = o.lanes[l].queue[at].seq
+            out.push_byte(l.to_u8())
+            out.push_u32_le(seq)
+            out.push_u16_le(o.lanes[l].queue[at].body.len().to_u16())
+            out.push_bytes(o.lanes[l].queue[at].body)
+            if o.lanes[l].queue[at].sends == 0 { o.lanes[l].sent = seq.wrapping_add(1) }
+            o.lanes[l].queue[at].sends = std.num.min(o.lanes[l].queue[at].sends, 1000) + 1
+            o.lanes[l].queue[at].sent_ns = now_ns
+            o.lanes[l].scan = at + 1
+            count += 1
+        }
+    }
+    if count > 0 { out.set(start, count.to_u8()) }
+    out.len() - start
+}
+
+/// Whether an acknowledgement of (`next`, `beyond`) covers `seq`.
+priv fn covers(next: u32, beyond: u32, seq: u32) -> bool {
+    if newer(next, seq) { return true }
+    let ahead = seq.wrapping_sub(next)
+    ahead < WINDOW.to_u32() && (beyond >> ahead) & 1 == 1
+}
+
+/// Reads the acknowledgements that start at `d[at]` and answers where they end. `None` means they
+/// are malformed or acknowledge what was never sent; nothing has changed then.
+pub fn Outbox.read_acks(mut o: Outbox, now_ns: u64, d: [u8], at: u64) -> Option<u64> {
+    if at >= d.len() { return .None }
+    let which = d[at]
+    if which == 0 || which.to_u64() >> LANES != 0 { return .None }
+    // Look at everything before changing anything.
+    let end = at + 1
+    for l in 0..LANES {
+        if (which >> l.to_u8()) & 1 == 0 { continue }
+        if d.len() - end < 8 { return .None }
+        let next = std.bytes.load_u32_le(d, end)
+        let beyond = std.bytes.load_u32_le(d, end + 4)
+        let sent = o.lanes[l].sent
+        if newer(next, sent) { return .None }
+        for i in 0..WINDOW.to_u32() {
+            if (beyond >> i) & 1 == 1 && !newer(sent, next.wrapping_add(i)) { return .None }
+        }
+        end += 8
+    }
+    let from = at + 1
+    for l in 0..LANES {
+        if (which >> l.to_u8()) & 1 == 0 { continue }
+        o.apply_ack(l, now_ns, std.bytes.load_u32_le(d, from), std.bytes.load_u32_le(d, from + 4))
+        from += 8
+    }
+    .Some(end)
+}
+
+priv fn Outbox.apply_ack(mut o: Outbox, lane: u64, now_ns: u64, next: u32, beyond: u32) {
+    let end = std.num.min(o.lanes[lane].queue.len(), WINDOW)
+    for i in 0..end {
+        let seq = o.lanes[lane].queue[i].seq
+        if o.lanes[lane].queue[i].acked || !covers(next, beyond, seq) { continue }
+        o.lanes[lane].queue[i].acked = true
+        // After a resend nobody knows which copy was acknowledged, so only a first copy is timed.
+        let sent_ns = o.lanes[lane].queue[i].sent_ns
+        if o.lanes[lane].queue[i].sends == 1 && now_ns >= sent_ns { o.time(now_ns - sent_ns) }
+    }
+    let done: u64 = 0
+    while done < end && o.lanes[lane].queue[done].acked {
+        o.lanes[lane].queued -= MESSAGE_HEADER + o.lanes[lane].queue[done].body.len()
+        done += 1
+    }
+    if done > 0 { o.lanes[lane].queue.drop_front(done) }
+}
+
+priv fn Outbox.time(mut o: Outbox, took_ns: u64) {
+    // At least 1, because zero stands for "no sample"; at most what could still matter.
+    let sample = std.num.clamp(took_ns, 1, MAX_RESEND_NS)
+    if o.rtt_ns == 0 {
+        o.rtt_ns = sample
+        o.rtt_var_ns = sample / 2
+    } else {
+        let off = if sample > o.rtt_ns { sample - o.rtt_ns } else { o.rtt_ns - sample }
+        o.rtt_var_ns = (3 * o.rtt_var_ns + off) / 4
+        o.rtt_ns = std.num.max((7 * o.rtt_ns + sample) / 8, 1)
+    }
+}
+
+@derive(Eq, Show)
+pub struct Message {
+    lane: u64,
+    body: Vec<u8>,
+}
+
+priv struct Held {
+    seq: u32,
+    body: Vec<u8>,
+}
+
+priv struct InLane {
+    /// The number of the next message to hand over.
+    next: u32,
+    /// Bit `i` says that message `next + i` is in `held`.
+    here: u32,
+    held: Vec<Held>,
+}
+
+pub struct Inbox {
+    priv lanes: Vec<InLane>,
+    priv held: u64,
+    /// The lanes to acknowledge, a bit each.
+    priv owed: u8,
+}
+
+/// `first` must be the one the peer's `Outbox` was made with.
+pub fn Inbox.new(first: u32) -> Inbox {
+    let lanes = Vec.with_capacity<InLane>(LANES)
+    for _ in 0..LANES { lanes.push(InLane { next: first, here: 0, held: [] }) }
+    Inbox { lanes: move lanes, held: 0, owed: 0 }
+}
+
+/// Reads the messages that start at `d[at]` and answers where they end; take them with `pop`.
+/// `None` means the section is malformed; nothing has changed then.
+pub fn Inbox.read(mut b: Inbox, d: [u8], at: u64) -> Option<u64> {
+    if at >= d.len() || d[at] == 0 { return .None }
+    let count = d[at].to_u64()
+    // Look at everything before changing anything.
+    let end = at + 1
+    for _ in 0..count {
+        if d.len() - end < MESSAGE_HEADER || d[end].to_u64() >= LANES { return .None }
+        let len = std.bytes.load_u16_le(d, end + 5).to_u64()
+        end += MESSAGE_HEADER
+        if len > MAX_MESSAGE || d.len() - end < len { return .None }
+        end += len
+    }
+    let from = at + 1
+    for _ in 0..count {
+        let len = std.bytes.load_u16_le(d, from + 5).to_u64()
+        let body = from + MESSAGE_HEADER
+        b.accept(d[from].to_u64(), std.bytes.load_u32_le(d, from + 1), d[body..body + len])
+        from = body + len
+    }
+    .Some(end)
+}
+
+priv fn Inbox.accept(mut b: Inbox, lane: u64, seq: u32, body: [u8]) {
+    // Duplicates count too: they mean that our last acknowledgement was lost.
+    b.owed = b.owed | (1u8 << lane.to_u8())
+    let ahead = seq.wrapping_sub(b.lanes[lane].next)
+    if ahead >= WINDOW.to_u32() || (b.lanes[lane].here >> ahead) & 1 == 1 { return }
+    // Refusing is safe, the peer sends it again. The next in line is never refused, or a full
+    // inbox could stay full forever.
+    if ahead != 0 && b.held + body.len() > MAX_HELD { return }
+    let copy = Vec.with_capacity<u8>(body.len())
+    copy.push_bytes(body)
+    b.held += body.len()
+    b.lanes[lane].here = b.lanes[lane].here | (1u32 << ahead)
+    b.lanes[lane].held.push(Held { seq, body: move copy })
+}
+
+/// Takes the next message whose turn it is. Call it until it answers `None` after each `read`:
+/// a lane accepts nothing further once 32 messages wait in it.
+pub fn Inbox.pop(mut b: Inbox) -> Option<Message> {
+    for lane in 0..LANES {
+        if b.lanes[lane].here & 1 == 0 { continue }
+        let next = b.lanes[lane].next
+        let .Some(at) = b.lanes[lane].held.find_index { h => h.seq == next } else { continue }
+        let .Some(found) = b.lanes[lane].held.try_remove(at) else { continue }
+        b.lanes[lane].next = next.wrapping_add(1)
+        b.lanes[lane].here = b.lanes[lane].here >> 1
+        b.held -= found.body.len()
+        return .Some(Message { lane, body: move found.body })
+    }
+    .None
+}
+
+/// Whether anything has arrived since the last `write_acks`.
+pub fn Inbox.owes_acks(b: Inbox) -> bool { b.owed != 0 }
+
+/// Appends one section, at most `MAX_ACKS` bytes, that acknowledges what arrived. Answers how many
+/// bytes it added; zero means nothing is owed and there is no section. A lost acknowledgement
+/// needs no care: the peer sends the message again, and that makes another one due.
+pub fn Inbox.write_acks(mut b: Inbox, mut out: std.bytes.Bytes) -> u64 {
+    if b.owed == 0 { return 0 }
+    let start = out.len()
+    out.push_byte(b.owed)
+    for l in 0..LANES {
+        if (b.owed >> l.to_u8()) & 1 == 0 { continue }
+        out.push_u32_le(b.lanes[l].next)
+        out.push_u32_le(b.lanes[l].here)
+    }
+    b.owed = 0
+    out.len() - start
+}
+
+priv const HAS_ACKS: u8 = 1
+priv const HAS_MESSAGES: u8 = 2
+/// What `Reliable.write` needs to be able to send everything it may have to.
+pub const FULL_PACKET: u64 = 1042
+
+/// Both directions of one session: an `Outbox` for what we say and an `Inbox` for what we hear.
+/// On the wire, a byte that says which sections follow, then acknowledgements, then messages.
+pub struct Reliable {
+    priv outbox: Outbox,
+    priv inbox: Inbox,
+}
+
+/// `first` as in `Outbox.new`: the same at both ends, different in each session.
+pub fn Reliable.new(first: u32) -> Reliable {
+    Reliable { outbox: Outbox.new(first), inbox: Inbox.new(first) }
+}
+
+pub fn Reliable.queue(mut r: Reliable, lane: u64, body: [u8]) -> Queued requires lane < LANES {
+    r.outbox.send(lane, body)
+}
+
+/// Appends what there is to say in at most `budget` bytes and answers how many it added. Zero
+/// means there was nothing. Offer at least `FULL_PACKET`, or a long message may never leave.
+pub fn Reliable.write(mut r: Reliable, now_ns: u64, budget: u64, mut out: std.bytes.Bytes) -> u64
+    requires budget > MAX_ACKS {
+    let start = out.len()
+    out.push_byte(0)
+    let acks = r.inbox.write_acks(mut out)
+    let messages = r.outbox.write(now_ns, budget - 1 - acks, mut out)
+    if acks + messages == 0 {
+        out.truncate(start)
+        return 0
+    }
+    out.set(start, (if acks > 0 { HAS_ACKS } else { 0 }) | (if messages > 0 { HAS_MESSAGES } else { 0 }))
+    out.len() - start
+}
+
+/// Reads what the peer wrote, from `d[at]` to the end of the datagram. `false` means that part or
+/// all of it made no sense and was ignored.
+pub fn Reliable.read(mut r: Reliable, now_ns: u64, d: [u8], at: u64) -> bool {
+    if at >= d.len() { return false }
+    let has = d[at]
+    if has == 0 || has > (HAS_ACKS | HAS_MESSAGES) { return false }
+    let end = at + 1
+    if has & HAS_ACKS != 0 {
+        let .Some(next) = r.outbox.read_acks(now_ns, d, end) else { return false }
+        end = next
+    }
+    if has & HAS_MESSAGES != 0 {
+        let .Some(next) = r.inbox.read(d, end) else { return false }
+        end = next
+    }
+    end == d.len()
+}
+
+/// Takes the next delivered message. Call it until it answers `None` after each `read`.
+pub fn Reliable.next(mut r: Reliable) -> Option<Message> { r.inbox.pop() }
+
+/// How many of our messages the peer hasn't acknowledged yet.
+pub fn Reliable.waiting(r: Reliable) -> u64 { r.outbox.waiting() }
+
+/// The smoothed round trip to the peer, or zero before the first acknowledgement.
+pub fn Reliable.round_trip_ns(r: Reliable) -> u64 { r.outbox.round_trip_ns() }

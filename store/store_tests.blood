@@ -37,6 +37,14 @@ priv fn conforms() needs { store.Store } fails { store.Stale, store.Unavailable 
     store.Store.save([store.Save { character: std.u64.MAX, version: 1, data: bytes.clone() }])?
     assert store.Store.load(std.u64.MAX)? == .Some(store.Saved { version: 1, data: move bytes })
     store.Store.save([])?
+
+    // A repeat is harmless, but only if the whole batch is already there.
+    store.Store.save([row(5, 1, "a"), row(6, 1, "b"), row(5, 2, "c")])?
+    store.Store.save([row(5, 1, "a"), row(6, 1, "b"), row(5, 2, "c")])?
+    assert holds(5, 2, "c")? && holds(6, 1, "b")?
+    assert refused(row(5, 2, "other"))?
+    let part = try { store.Store.save([row(5, 2, "c"), row(7, 1, "d")])?; false } catch { store.Stale { .. } => true, _ => ? }
+    assert part && store.Store.load(7)? is .None
 }
 
 priv fn refused(s: store.Save) -> bool needs { store.Store } fails { store.Unavailable } {
@@ -48,4 +56,164 @@ priv fn refused(s: store.Save) -> bool needs { store.Store } fails { store.Unava
 
 test "memory keeps records and refuses what is out of date" {
     provide { store.Memory } { conforms()? }
+}
+
+test "SQLite keeps records and refuses what is out of date" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, store.Sql } {
+        store.create_tables()?
+        store.create_tables()?
+        conforms()?
+    }
+}
+
+test "a SQLite file still has the records after it is closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rampage-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("world.db")?
+        provide { sql.sqlite.Open(path, .{}), store.Sql } {
+            store.create_tables()?
+            store.Store.save([row(1, 1, "sword")])?
+        }
+        provide { sql.sqlite.Open(path, .{}), store.Sql } {
+            store.create_tables()?
+            assert holds(1, 1, "sword")?
+        }
+    }
+}
+
+/// Collects until `count` answers are in, as a game would over several ticks.
+priv fn collect(s: store.Saver, count: u64) -> Vec<store.Answer> needs { std.tasks.Tasks } {
+    let out: Vec<store.Answer> = []
+    while out.len() < count {
+        match s.collect() {
+            .Some(a) => out.push(a)
+            .None => { let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { std.tasks.Cancelled { .. } => false } }
+        }
+    }
+    out
+}
+
+/// Hands `s` the same work whatever happens in between, and returns every answer.
+priv fn a_busy_session(s: store.Saver) -> Vec<store.Answer> needs { std.tasks.Tasks, store.Store } {
+    let answers: Vec<store.Answer> = []
+    scope {
+        let worker = fork { s.run() }
+        s.load(1)
+        s.save(10, [row(1, 1, "a"), row(2, 1, "b")])
+        s.save(11, [row(1, 2, "c")])
+        s.load(1)
+        s.save(12, [row(3, 1, "d")])
+        s.save(13, [row(2, 1, "not b")])
+        s.save(14, [row(4, 1, "e")])
+        answers.append_move(collect(s, 4))
+        // Work handed in just before closing still gets done.
+        s.save(15, [row(4, 2, "f")])
+        s.close()
+        worker.join_ok()
+        while s.collect() is .Some(a) { answers.push(a.clone()) }
+    }
+    answers
+}
+
+test "the saver answers everything, in order" {
+    provide { std.tasks.PoolTasks, store.Memory } {
+        let s = store.Saver.new()
+        defer store.Saver.release(move s)
+        let stored = store.Saved { version: 2, data: std.bytes.of_str("c") }
+        let expected: Vec<store.Answer> = [
+            .Loaded { character: 1, saved: .None }, .Saved { ticket: 10 }, .Saved { ticket: 11 },
+            .Loaded { character: 1, saved: .Some(move stored) }, .Saved { ticket: 12 },
+            .Stale { ticket: 13, character: 2 }, .Saved { ticket: 14 }, .Saved { ticket: 15 },
+        ]
+        assert a_busy_session(s) == expected
+        assert holds(1, 2, "c")? && holds(2, 1, "b")? && holds(3, 1, "d")? && holds(4, 2, "f")?
+    }
+}
+
+test "saves queued before the saver starts are merged and still refused one by one" {
+    provide { store.Memory } {
+        let s = store.Saver.new()
+        defer store.Saver.release(move s)
+        for c in 1u64..=600 { s.save(c, [row(c, if c == 300 { 7 } else { 1 }, "x")]) }
+        s.close()
+        s.run()
+        for c in 1u64..=600 {
+            let expected: store.Answer = if c == 300 { .Stale { ticket: c, character: c } } else { .Saved { ticket: c } }
+            assert s.collect() == .Some(expected)
+            assert store.Store.load(c)?.is_some() == (c != 300)
+        }
+        assert s.collect() is .None
+    }
+}
+
+priv layer Down: store.Store {
+    fn load(_character: u64) -> Option<store.Saved> fails { store.Unavailable } { fail store.Unavailable { why: "down" } }
+    fn save(_batch: [store.Save]) fails { store.Unavailable } { fail store.Unavailable { why: "down" } }
+}
+
+/// Writes, and then loses the connection before saying so.
+priv layer LosesAnswers: store.Store needs { store.Store } {
+    fn load(character: u64) -> Option<store.Saved> fails { store.Unavailable } { store.Store.load(character)? }
+    fn save(batch: [store.Save]) fails { store.Stale, store.Unavailable } {
+        store.Store.save(batch)?
+        fail store.Unavailable { why: "lost" }
+    }
+}
+
+test "the saver reports a database that is down" {
+    provide { Down } {
+        let s = store.Saver.new()
+        defer store.Saver.release(move s)
+        s.load(1)
+        s.save(5, [row(1, 1, "a")])
+        s.save(6, [row(2, 1, "b")])
+        s.close()
+        s.run()
+        assert s.collect() == .Some(.LoadFailed { character: 1, why: "down" })
+        assert s.collect() == .Some(.SaveFailed { ticket: 5, why: "down" })
+        assert s.collect() == .Some(.SaveFailed { ticket: 6, why: "down" })
+        assert s.collect() is .None
+        // Nothing is dropped without a word, not even work that comes too late.
+        s.save(7, [row(3, 1, "c")])
+        s.load(3)
+        assert s.collect() is .Some(.SaveFailed { ticket: 7, .. })
+        assert s.collect() is .Some(.LoadFailed { character: 3, .. })
+    }
+}
+
+priv fn lose_an_answer() -> bool needs { store.Store } fails { store.Stale } {
+    provide { LosesAnswers } {
+        try { store.Store.save([row(1, 1, "a"), row(2, 1, "b")])?; false } catch { store.Unavailable { .. } => true, _ => ? }
+    }
+}
+
+test "a save that was written but never confirmed can be repeated" {
+    provide { store.Memory } {
+        assert lose_an_answer()?
+        store.Store.save([row(1, 1, "a"), row(2, 1, "b")])?
+        assert holds(1, 1, "a")? && holds(2, 1, "b")?
+    }
+}
+
+/// Set `RAMPAGE_TEST_PG` to a database it may write to, such as `postgres://user:password@127.0.0.1/test`.
+/// It empties the `characters` table there. Without that setting it uses SQLite.
+test "the SQL layer does the same on the database RAMPAGE_TEST_PG names" {
+    provide { std.sys.Host } {
+        match std.sys.Env.var("RAMPAGE_TEST_PG") {
+            .Some(url) => {
+                let pool = sql.pg.Pool.open_url(url)?
+                defer pool.close()
+                provide { sql.pg.Pooled(pool), store.Sql } {
+                    store.create_tables()?
+                    sql.exec_script("DELETE FROM characters")?
+                    conforms()?
+                }
+            }
+            .None => provide { sql.sqlite.Memory, store.Sql } {
+                store.create_tables()?
+                conforms()?
+            }
+        }
+    }
 }

@@ -6,16 +6,24 @@ pub layer Memory: Store {
     defer records_free(move records)
 
     fn load(character: u64) -> Option<Saved> { std.sync.Mutex.with(records.all) { mut all => all.lookup(character) } }
-    fn save(batch: [Save]) fails { Stale } { std.sync.Mutex.with(records.all) { mut all => write_all(mut all, batch)? } }
+    fn save(batch: [Save]) fails { Stale } { std.sync.Mutex.with(records.all) { mut all => save_in(mut all, batch)? } }
 }
 
-priv linear struct Records { all: std.sync.Mutex<Map<u64, Saved>> }
+priv struct Records { all: std.sync.Mutex<Map<u64, Saved>> }
 
 priv fn Records.new() -> Records { Records { all: std.sync.Mutex.new<Map<u64, Saved>>(Map.new()) } }
 
 priv fn records_free(move records: Records) {
     let Records { all } = move records
     let _ = std.sync.Mutex.into_inner(move all)
+}
+
+priv fn save_in(mut all: Map<u64, Saved>, batch: [Save]) fails { Stale } {
+    try { write_all(mut all, batch)? } catch { Stale { character } => {
+        for i in last_of_each(batch) {
+            if !is_stored(batch[i], all.lookup(batch[i].character)) { fail Stale { character } }
+        }
+    } }
 }
 
 priv fn write_all(mut all: Map<u64, Saved>, batch: [Save]) fails { Stale } {
