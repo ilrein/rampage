@@ -1,0 +1,209 @@
+/// Login tickets, modelled on the netcode standard's connect tokens
+/// (github.com/mas-bandwidth/netcode, STANDARD.md).
+///
+/// 1. The login service checks the player's password, calls `Grant.issue` and returns the grant over
+///    HTTPS. It shares one 32-byte service key with the game servers and nothing else.
+/// 2. The client asks the game server for a challenge, a cookie that depends on its address, and
+///    answers with the ticket, the cookie, a fresh random salt and `SessionKeys.proof`.
+/// 3. The server checks its cookie, opens the ticket with `Ticket.open`, derives the same `SessionKeys`,
+///    checks the proof, and spends the ticket in `SpentTickets`. Only then does it store anything.
+///
+/// The ticket itself crosses the network in the clear, so holding one proves nothing. The proof does:
+/// it needs the secret, which only ever travelled over HTTPS, and it fits one cookie, so someone who
+/// copies a login off the network can't use it from another address.
+///
+/// SECURITY: this rests on Blood's `std.crypto`, which is pre-alpha and has had no independent audit,
+/// and this design hasn't had one either. Don't protect anything valuable with it yet.
+///
+/// Nothing here does I/O: the caller passes in the time and the random bytes.
+namespace rampage
+
+pub const TICKET_BYTES: u64 = 101
+/// How much randomness `Grant.issue` needs. It must come from `std.sys.Random`, fresh every time.
+pub const GRANT_RANDOM: u64 = 64
+pub const GRANT_BYTES: u64 = 141
+priv const TICKET_VERSION: u8 = 1
+/// The readable part: version, server, expiry, salt. It is authenticated, not hidden.
+priv const TICKET_HEAD: u64 = 37
+priv const TICKET_SECRETS: u64 = 48
+
+/// What the login service hands to a player who has proved who they are. Send it only over HTTPS.
+pub struct Grant {
+    /// Goes to the game server as is; the client can't read or change it.
+    ticket: [u8; 101],
+    /// Random, and independent of the player's address, so a phone that changes networks keeps it.
+    session: u64,
+    /// Never goes over the game's own connection.
+    secret: [u8; 32],
+}
+
+/// What a game server learns from a ticket it accepts.
+pub struct Ticket {
+    /// The permanent character id, not the id of its entity in one zone.
+    character: u64,
+    session: u64,
+    /// Unix seconds.
+    expires: u64,
+    secret: [u8; 32],
+}
+
+/// Everything derived for one connection. Both ends arrive at the same one.
+pub struct SessionKeys {
+    id: u64,
+    to_server: [u8; 32],
+    to_client: [u8; 32],
+    /// The client sends this to show that it knows the secret. Compare it with `SessionKeys.proves`.
+    proof: [u8; 16],
+}
+
+/// A key for this one ticket. The 24-byte random salt makes a repeat practically impossible, which a
+/// random 12-byte nonce under one long-lived key would not.
+priv fn ticket_key(service_key: [u8; 32], salt: [u8]) -> [u8; 32] {
+    let prk = std.crypto.hkdf_sha256_extract(salt, service_key)
+    defer std.mem.volatile_zero(mut prk)
+    let key: [u8; 32] = [0; 32]
+    try { std.crypto.hkdf_sha256_expand_into(prk, b"rampage ticket v1", mut key)? } catch {
+        std.crypto.HkdfError.OutputTooLong => { assert false } // 32 bytes is within HKDF's limit
+    }
+    key
+}
+
+/// Makes a ticket that lets `character` into the game server numbered `server` until `expires` (Unix
+/// seconds). Keep it short, about a minute: a ticket can't be recalled.
+pub fn Grant.issue(
+    service_key: [u8; 32], random: [u8; 64], character: u64, server: u32, expires: u64,
+) -> Grant {
+    let session = std.bytes.load_u64_le(random, 0)
+    let secret: [u8; 32] = [0; 32]
+    for i in 0..32u64 { secret[i] = random[8 + i] }
+
+    let out = std.bytes.Bytes.with_capacity(TICKET_BYTES)
+    out.push_byte(TICKET_VERSION)
+    out.push_u32_le(server)
+    out.push_u64_le(expires)
+    out.push_bytes(random[40..64])
+    let head: [u8; 37] = [0; 37]
+    for i in 0..TICKET_HEAD { head[i] = out.view_of()[i] }
+
+    let plain: [u8; 48] = [0; 48]
+    defer std.mem.volatile_zero(mut plain)
+    for i in 0..8u64 {
+        plain[i] = (character >> (8 * i)).to_u8()
+        plain[8 + i] = random[i]
+    }
+    for i in 0..32u64 { plain[16 + i] = secret[i] }
+
+    let key = ticket_key(service_key, random[40..64])
+    defer std.mem.volatile_zero(mut key)
+    let nonce: [u8; 12] = [0; 12]
+    try { std.crypto.chacha20_poly1305_seal(key, nonce, head, plain, mut out)? } catch {
+        std.crypto.AeadSealError.InputTooLong => { assert false } // a ticket is far below the cipher's limit
+    }
+    let ticket: [u8; 101] = [0; 101]
+    for i in 0..TICKET_BYTES { ticket[i] = out.view_of()[i] }
+    Grant { ticket, session, secret }
+}
+
+/// The form the login service sends to the client.
+pub fn Grant.encode(g: Grant, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_bytes(g.ticket)
+    out.push_u64_le(g.session)
+    out.push_bytes(g.secret)
+}
+
+pub fn Grant.decode(d: [u8]) -> Option<Grant> {
+    if d.len() != GRANT_BYTES { return .None }
+    let ticket: [u8; 101] = [0; 101]
+    let secret: [u8; 32] = [0; 32]
+    for i in 0..TICKET_BYTES { ticket[i] = d[i] }
+    for i in 0..32u64 { secret[i] = d[TICKET_BYTES + 8 + i] }
+    .Some(Grant { ticket, session: std.bytes.load_u64_le(d, TICKET_BYTES), secret })
+}
+
+/// Reads a ticket that anyone may have sent: `None` if it is forged, altered, expired or meant for
+/// another server. The cheap checks come first. `now` is in Unix seconds.
+pub fn Ticket.open(service_key: [u8; 32], server: u32, now: u64, d: [u8]) -> Option<Ticket> {
+    if d.len() != TICKET_BYTES || d[0] != TICKET_VERSION { return .None }
+    let expires = std.bytes.load_u64_le(d, 5)
+    if std.bytes.load_u32_le(d, 1) != server || now >= expires { return .None }
+
+    let key = ticket_key(service_key, d[13..TICKET_HEAD])
+    defer std.mem.volatile_zero(mut key)
+    let nonce: [u8; 12] = [0; 12]
+    let plain: [u8; 48] = [0; 48]
+    defer std.mem.volatile_zero(mut plain)
+    let ok = try {
+        std.crypto.chacha20_poly1305_open_into(
+            key, nonce, d[0..TICKET_HEAD], d[TICKET_HEAD..TICKET_BYTES], mut plain,
+        )?
+        true
+    } catch { std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => false }
+    if !ok { return .None }
+    let secret: [u8; 32] = [0; 32]
+    for i in 0..32u64 { secret[i] = plain[16 + i] }
+    .Some(Ticket {
+        character: std.bytes.load_u64_le(plain, 0),
+        session: std.bytes.load_u64_le(plain, 8),
+        expires,
+        secret,
+    })
+}
+
+/// The keys for one connection. `cookie` is the server's challenge and `salt` is 8 random bytes that
+/// the client draws for every attempt to connect. Together they give each connection its own keys;
+/// counting packets from 1 twice under one key would break the encryption.
+pub fn SessionKeys.derive(id: u64, secret: [u8; 32], cookie: u64, salt: u64) -> SessionKeys {
+    let info = std.bytes.Bytes.with_capacity(48)
+    info.push_str("rampage session v1")
+    info.push_u64_le(id)
+    info.push_u64_le(cookie)
+    info.push_u64_le(salt)
+    let okm: [u8; 80] = [0; 80]
+    defer std.mem.volatile_zero(mut okm)
+    // The secret is already 32 uniformly random bytes, so HKDF's extract step isn't needed.
+    try { std.crypto.hkdf_sha256_expand_into(secret, info, mut okm)? } catch {
+        std.crypto.HkdfError.OutputTooLong => { assert false } // 80 bytes is within HKDF's limit
+    }
+    let to_server: [u8; 32] = [0; 32]
+    let to_client: [u8; 32] = [0; 32]
+    let proof: [u8; 16] = [0; 16]
+    for i in 0..32u64 {
+        to_server[i] = okm[i]
+        to_client[i] = okm[32 + i]
+    }
+    for i in 0..16u64 { proof[i] = okm[64 + i] }
+    SessionKeys { id, to_server, to_client, proof }
+}
+
+/// Whether the client knew the secret. Takes the same time wherever the first difference is.
+pub fn SessionKeys.proves(s: SessionKeys, proof: [u8]) -> bool {
+    std.crypto.ct_eq(s.proof, proof)
+}
+
+/// The tickets already used on this server, so that a recorded login can't be played back once its
+/// player has left. Each is forgotten when it expires, so this holds one ticket lifetime of logins.
+pub struct SpentTickets {
+    priv until: Map<u64, u64>,
+    priv next_sweep: u64,
+}
+
+pub fn SpentTickets.new() -> SpentTickets {
+    SpentTickets { until: Map.new<u64, u64>(), next_sweep: 0 }
+}
+
+/// How many tickets are remembered.
+pub fn SpentTickets.len(s: SpentTickets) -> u64 { s.until.len() }
+
+/// Marks a ticket as used; `false` if it already was. Call it only after `SessionKeys.proves`, or anyone
+/// who sees a ticket could use it up. When a login is resent because the welcome was lost, look for
+/// the live session first and answer that instead.
+pub fn SpentTickets.spend(mut s: SpentTickets, t: Ticket, now: u64) -> bool {
+    if now >= t.expires || s.until.contains(t.session) { return false }
+    if now >= s.next_sweep {
+        s.until.retain({ (_id: u64, expires: u64) -> bool => expires > now })
+        s.next_sweep = now + 10
+    }
+    s.until.insert(t.session, t.expires)
+    true
+}
