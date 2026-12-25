@@ -1,0 +1,31 @@
+/// A player walks into a gate: everything a zone server does about it.
+namespace cluster
+
+@derive(Copy, Eq, Show)
+pub enum Crossing {
+    /// Not standing in a gate.
+    Stay,
+    /// The zone behind the gate is down or full. The player stays here and plays on.
+    Closed { zone: u32 },
+    /// The character is gone from this zone. Remove it and tell the player to connect to `addr`,
+    /// or, if that is `None`, to ask again in a moment: the zone went down just now.
+    Moved { zone: u32, addr: Option<std.sys.SocketAddr> },
+    /// The store didn't answer. Freeze the character and call `Roster.settle` until it is gone.
+    Unsure,
+    /// We don't play this character.
+    NotHeld,
+}
+
+/// Call it for a player who may be in a gate. `c` is the character as it is now.
+pub fn Roster.cross(mut r: Roster, atlas: Atlas, d: Directory, c: Character, now_ns: u64) -> Crossing needs { store.Store } {
+    let .Some(gate) = atlas.gate_at(r.zone, c.x, c.y) else { return .Stay }
+    let .Some(next) = d.find(gate.to, now_ns) else { return .Closed { zone: gate.to } }
+    if next.is_full() { return .Closed { zone: gate.to } }
+    let arriving = Character { id: c.id, x: gate.to_x, y: gate.to_y, data: c.data.clone() }
+    match r.send(arriving, gate.to) {
+        // Not always the gate's zone: the character may have been moved from elsewhere already.
+        .Gone { zone } => .Moved { zone, addr: d.find(zone, now_ns).map { move z => z.addr } }
+        .Unsure => .Unsure
+        .NotHeld => .NotHeld
+    }
+}

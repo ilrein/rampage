@@ -1,0 +1,10 @@
+/// `cluster`: one world on many servers. Each zone is its own process; this package knows which
+/// zones are up, where the gates between them are, and how to move a player through one without
+/// the player ever being in two zones or in none.
+Package {
+    name: "cluster"
+    version: "0.1.0"
+    caps: [.Random]
+    deps: [Dep { name: "store" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

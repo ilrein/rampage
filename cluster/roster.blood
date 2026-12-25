@@ -1,0 +1,251 @@
+/// Who a zone is playing right now, and the only code that may write their records.
+///
+/// Three rules keep a character in exactly one zone:
+///
+/// 1. The stored record names the zone. A zone plays a character only after writing its own `holder`
+///    into a record that already names that zone.
+/// 2. Every write carries the next version number and the store refuses any other. So of two zones
+///    that try, one wins, and a server that stalled and came back can't overwrite its successor.
+/// 3. A write that failed without an answer may have happened. The roster then reads the record
+///    before it does anything else, and a player who was leaving stays frozen until it knows.
+///
+/// None of this proves who the player is: check their login before `arrive`.
+namespace cluster
+
+priv const TRIES: u64 = 4
+
+priv struct Held {
+    version: u64,
+    /// The record that sends the character away, while we don't know whether it was written.
+    leaving: Option<Vec<u8>>,
+}
+
+pub struct Roster {
+    zone: u32,
+    /// Random per process, so a restarted server is not mistaken for the one before it.
+    priv holder: u64,
+    priv held: Map<u64, Held>,
+}
+
+@derive(Eq, Show)
+pub enum Arrival {
+    /// The character is ours to play, starting from this state.
+    Here { character: Character },
+    /// We were already playing it: the player reconnected.
+    Already,
+    /// The store has never heard of it. `create` it, in whichever zone new players start.
+    New,
+    /// It is in another zone. Send the player there.
+    Elsewhere { zone: u32 },
+    /// The store didn't answer. Let nobody in, and try again.
+    Unsure,
+    /// The record can't be read. Trying again won't help.
+    Unreadable,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Departure {
+    /// Stop playing the character and point the player at `zone`.
+    Gone { zone: u32 },
+    /// The store didn't answer. Keep the character frozen and call `settle` until it is gone.
+    Unsure,
+    /// We don't play this character.
+    NotHeld,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Saving {
+    Stored,
+    /// Nothing was written: `character` belongs to `zone` now. Stop playing it, then save the rest.
+    Lost { character: u64, zone: u32 },
+    /// Nothing was written: `character` isn't ours, or is on its way out.
+    NotHeld { character: u64 },
+    /// The store didn't answer. It may or may not have been written; save again later.
+    Unsure,
+}
+
+pub fn Roster.new(zone: u32) -> Roster needs { std.sys.Random } fails { std.os.Errno } {
+    // Hashing nothing under a random key is a random number; 0 is taken by "nobody".
+    let key = std.crypto.SipKey.random()?
+    Roster { zone, holder: std.num.max(key.hash24([]), 1), held: Map.new() }
+}
+
+pub fn Roster.len(r: Roster) -> u64 { r.held.len() }
+
+/// Whether the game may move this character and act on it: it is ours and not on its way out.
+pub fn Roster.plays(r: Roster, character: u64) -> bool {
+    let .Some(h) = r.held.get_view(character) else { return false }
+    h.leaving is .None
+}
+
+/// The characters to call `settle` on.
+pub fn Roster.unsettled(r: Roster) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    r.held.for_each { (id: u64, h: Held) -> () => if h.leaving is .Some(_) { ids.push(id) } }
+    ids
+}
+
+priv enum Answer { Found { version: u64, record: Record }, Missing, Silent, Garbled }
+
+priv fn look_up(character: u64) -> Answer needs { store.Store } {
+    let found = try { store.Store.load(character)? } catch { store.Unavailable { .. } => return .Silent }
+    let .Some(saved) = found else { return .Missing }
+    let .Some(record) = Record.decode(saved.data) else { return .Garbled }
+    .Found { version: saved.version, record }
+}
+
+@derive(Copy)
+priv enum Wrote { Yes, Refused { character: u64 }, Silent }
+
+priv fn write(batch: [store.Save]) -> Wrote needs { store.Store } {
+    try { store.Store.save(batch)?; Wrote.Yes } catch {
+        store.Stale { character } => Wrote.Refused { character },
+        store.Unavailable { .. } => Wrote.Silent,
+    }
+}
+
+/// Takes over a character whose player has just connected here.
+pub fn Roster.arrive(mut r: Roster, character: u64) -> Arrival needs { store.Store } {
+    if r.held.contains(character) { return if r.plays(character) { .Already } else { .Unsure } }
+    for _ in 0..TRIES {
+        match look_up(character) {
+            .Missing => return .New,
+            .Silent => return .Unsure,
+            .Garbled => return .Unreadable,
+            .Found { version, record } => {
+                if record.zone != r.zone { return .Elsewhere { zone: record.zone } }
+                let claim = Record { holder: r.holder, ..record }
+                match write([store.Save { character, version: version + 1, data: claim.encode() }]) {
+                    .Yes => {
+                        r.held.insert(character, Held { version: version + 1, leaving: .None })
+                        return .Here { character: Character { id: character, x: claim.x, y: claim.y, data: claim.data.clone() } }
+                    }
+                    // If the claim was written after all, the next `arrive` simply claims again.
+                    .Silent => return .Unsure,
+                    // Somebody else wrote in between. Look again.
+                    .Refused { .. } => {}
+                }
+            }
+        }
+    }
+    .Unsure
+}
+
+/// Stores a brand-new character in this zone and starts playing it. If the character turns out to
+/// exist, this is `arrive`, and nothing is overwritten.
+pub fn Roster.create(mut r: Roster, c: Character) -> Arrival needs { store.Store } {
+    let first = Record { zone: r.zone, holder: r.holder, x: c.x, y: c.y, data: c.data.clone() }
+    match write([store.Save { character: c.id, version: 1, data: first.encode() }]) {
+        .Yes => {
+            r.held.insert(c.id, Held { version: 1, leaving: .None })
+            .Here { character: c.clone() }
+        }
+        .Refused { .. } => r.arrive(c.id)
+        .Silent => .Unsure
+    }
+}
+
+/// Saves characters we play, all of them or none. Two players who trade must be in one call, and
+/// may be told the trade is done only after `Stored`. Name each character once.
+pub fn Roster.save(mut r: Roster, characters: [Character]) -> Saving needs { store.Store } {
+    for c in characters {
+        if !r.plays(c.id) { return .NotHeld { character: c.id } }
+    }
+    // Each refusal fixes one stale version number, so this many rounds are enough.
+    for _ in 0..characters.len() + TRIES {
+        let batch: Vec<store.Save> = []
+        for c in characters {
+            let record = Record { zone: r.zone, holder: r.holder, x: c.x, y: c.y, data: c.data.clone() }
+            batch.push(store.Save { character: c.id, version: r.version(c.id) + 1, data: record.encode() })
+        }
+        match write(batch) {
+            .Yes => {
+                for c in characters { r.advance(c.id) }
+                return .Stored
+            }
+            .Silent => return .Unsure,
+            .Refused { character } => match r.recheck(character) {
+                .Ours => {}
+                .Theirs { zone } => return .Lost { character, zone },
+                .Silent => return .Unsure,
+            }
+        }
+    }
+    .Unsure
+}
+
+/// Saves the character for the last time and gives it to `zone`. Its next home sees exactly this
+/// state. To log a player out, send them to the zone they are already in.
+pub fn Roster.send(mut r: Roster, c: Character, zone: u32) -> Departure needs { store.Store } {
+    if !r.plays(c.id) { return if r.held.contains(c.id) { .Unsure } else { .NotHeld } }
+    let away = Record { zone, holder: 0, x: c.x, y: c.y, data: c.data.clone() }
+    r.held.insert(c.id, Held { version: r.version(c.id), leaving: .Some(away.encode()) })
+    r.push_out(c.id)
+}
+
+/// Finds out what became of a `send` that went unanswered, and finishes it.
+pub fn Roster.settle(mut r: Roster, character: u64) -> Departure needs { store.Store } {
+    if !r.held.contains(character) { return .NotHeld }
+    if r.plays(character) { return .NotHeld }
+    match r.recheck(character) {
+        .Ours => r.push_out(character)
+        .Theirs { zone } => .Gone { zone }
+        .Silent => .Unsure
+    }
+}
+
+priv fn Roster.push_out(mut r: Roster, character: u64) -> Departure needs { store.Store } {
+    for _ in 0..TRIES {
+        let data = r.parting(character)
+        let to = Record.decode(data).map { move d => d.zone } ?? r.zone
+        match write([store.Save { character, version: r.version(character) + 1, data }]) {
+            .Yes => {
+                let _ = r.held.remove(character)
+                return .Gone { zone: to }
+            }
+            .Silent => return .Unsure,
+            .Refused { .. } => match r.recheck(character) {
+                .Ours => {}
+                .Theirs { zone } => return .Gone { zone },
+                .Silent => return .Unsure,
+            }
+        }
+    }
+    .Unsure
+}
+
+@derive(Copy)
+priv enum Owner { Ours, Theirs { zone: u32 }, Silent }
+
+/// Reads the truth after a write was refused or went unanswered. If the character is still ours, we
+/// catch up with its version; if not, we let go of it.
+priv fn Roster.recheck(mut r: Roster, character: u64) -> Owner needs { store.Store } {
+    match look_up(character) {
+        .Found { version, record } => {
+            if record.zone == r.zone && record.holder == r.holder {
+                let leaving = r.held.get_view(character).map { move h => h.leaving.clone() } ?? .None
+                r.held.insert(character, Held { version, leaving })
+                return .Ours
+            }
+            let _ = r.held.remove(character)
+            .Theirs { zone: record.zone }
+        }
+        // A record we wrote can't be missing or garbled, so treat the store as unwell.
+        .Silent | .Missing | .Garbled => .Silent
+    }
+}
+
+priv fn Roster.version(r: Roster, character: u64) -> u64 {
+    let .Some(h) = r.held.get_view(character) else { return 0 }
+    h.version
+}
+
+priv fn Roster.advance(mut r: Roster, character: u64) {
+    let _ = r.held.modify(character) { mut h => h.version += 1 }
+}
+
+priv fn Roster.parting(r: Roster, character: u64) -> Vec<u8> {
+    let .Some(h) = r.held.get_view(character) else { return [] }
+    let .Some(data) = h.leaving else { return [] }
+    data.clone()
+}
