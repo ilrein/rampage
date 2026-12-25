@@ -5,8 +5,18 @@ priv struct Meadow {}
 
 /// The least a game can do: players start in the middle and walk 1 mm per unit of stick.
 impl rampage.Game for Meadow {
-    fn join(mut _g: Self, w: rampage.World) -> rampage.Entity {
-        rampage.Entity { kind: 1, hp: 100, x: w.size / 2, y: w.size / 2 }
+    fn join(mut _g: Self, w: rampage.World, _character: u64, saved: Option<Vec<u8>>) -> rampage.Entity {
+        let x = if saved is .Some(d) { std.bytes.load_u32_le(d, 0).to_i32() } else { w.size / 2 }
+        rampage.Entity { kind: 1, hp: 100, x, y: w.size / 2 }
+    }
+    fn save(_g: Self, e: rampage.Entity) -> Vec<u8> {
+        let d: Vec<u8> = []
+        d.push_u32_le(e.x.to_u32())
+        d
+    }
+    /// Everyone hears everything.
+    fn message(mut _g: Self, mut w: rampage.World, _from: u32, lane: u64, bytes: [u8]) {
+        w.tell_near(0, 0, std.i32.MAX, lane, bytes)
     }
     fn tick(mut _g: Self, mut w: rampage.World) {
         for i in 0..w.entities.len() {
@@ -17,19 +27,14 @@ impl rampage.Game for Meadow {
     }
 }
 
-test "client messages survive a round trip" (seed: u64, mut t: std.Tape) {
+test "a move survives a round trip" (seed: u64, mut t: std.Tape) {
     let input = rampage.Input {
         seq: t.draw<u32>(), dx: t.draw<i8>(), dy: t.draw<i8>(), buttons: t.draw<u8>(),
     }
-    let token = t.draw<u64>()
-    let messages: [rampage.FromClient; 4] = [
-        .Hello { version: t.draw<u16>() }, .Join { token }, .Move { token, ack: t.draw<u32>(), input }, .Leave { token },
-    ]
+    let ack = t.draw<u32>()
     let b = std.bytes.Bytes.new()
-    for m in messages {
-        m.encode(mut b)
-        assert rampage.FromClient.decode(b) == .Some(m)
-    }
+    rampage.encode_move(ack, input, mut b)
+    assert rampage.FromClient.decode(b) == .Some(.Move { ack, input })
 }
 
 priv fn draw_view(mut t: std.Tape, old: [rampage.Seen]) -> Vec<rampage.Seen> {
@@ -52,6 +57,7 @@ priv fn draw_view(mut t: std.Tape, old: [rampage.Seen]) -> Vec<rampage.Seen> {
 
 test "a snapshot turns the old view into the new one" (seed: u64, mut t: std.Tape) {
     let s = rampage.Scratch.new()
+    let msg = std.bytes.Bytes.new()
     let had = rampage.View { tick: 4, seen: draw_view(mut t, []) }
     let want = draw_view(mut t, had.seen)
     let promised = rampage.View {}
@@ -60,10 +66,10 @@ test "a snapshot turns the old view into the new one" (seed: u64, mut t: std.Tap
     for round in 0..12u32 {
         s.wanted.clear()
         for e in want { s.wanted.push(rampage.Candidate { now: e, rank: e.id.to_i64() }) }
-        rampage.encode_snapshot(5 + round, 7, rampage.View { tick: 4 + round, seen: base.clone() }, mut s, mut promised)
-        assert s.tx.len() <= rampage.MAX_DATAGRAM
-        assert rampage.FromServer.decode(s.tx) == .Some(.Snapshot { tick: 5 + round, base: 4 + round, last_seq: 7 })
-        let .Some(got) = rampage.apply_snapshot(s.tx, base) else { return assert false }
+        rampage.encode_snapshot(5 + round, 7, rampage.View { tick: 4 + round, seen: base.clone() }, mut s, mut msg, mut promised)
+        assert msg.len() <= rampage.MAX_PAYLOAD
+        assert rampage.FromServer.decode(msg) == .Some(.Snapshot { tick: 5 + round, base: 4 + round, last_seq: 7 })
+        let .Some(got) = rampage.apply_snapshot(msg, base) else { return assert false }
         assert got.seen == promised.seen && got.tick == 5 + round
         base = move got.seen
     }
@@ -72,11 +78,12 @@ test "a snapshot turns the old view into the new one" (seed: u64, mut t: std.Tap
 
 test "damaged snapshots are refused or read, never a trap" (seed: u64, mut t: std.Tape) {
     let s = rampage.Scratch.new()
+    let msg = std.bytes.Bytes.new()
     let had = rampage.View { tick: 4, seen: draw_view(mut t, []) }
     for e in draw_view(mut t, had.seen) { s.wanted.push(rampage.Candidate { now: e, rank: 0 }) }
     let out = rampage.View {}
-    rampage.encode_snapshot(5, 0, had, mut s, mut out)
-    let d = s.tx.view_of().to_vec()
+    rampage.encode_snapshot(5, 0, had, mut s, mut msg, mut out)
+    let d = msg.view_of().to_vec()
     for _ in 0..1 + t.pick(4) { d[t.pick(d.len())] = t.draw<u8>() }
     d.truncate(t.pick(d.len() + 1))
     if rampage.apply_snapshot(d, had.seen) is .Some(v) { assert v.seen.len() <= had.seen.len() + 255 }
@@ -103,20 +110,11 @@ test "keep_nearest keeps the closest, and always me" (seed: u64, mut t: std.Tape
 
 test "no bytes from the network can trap the decoders" (seed: u64, mut t: std.Tape) {
     let b = std.bytes.Bytes.new()
-    let tags: [u8; 8] = [0, 1, 2, 3, 4, 17, 18, 19]
-    b.push_byte(tags[t.pick(8)])
+    let tags: [u8; 9] = [0, 1, 2, 3, 4, 5, 18, 19, 20]
+    b.push_byte(tags[t.pick(9)])
     for _ in 0..t.pick(60) { b.push_byte(t.draw<u8>()) }
-    let read = rampage.FromClient.decode(b) is .Some(_) || rampage.FromServer.decode(b) is .Some(_)
-    // The shortest real message has 7 bytes, so nothing below that may be accepted.
-    assert !read || b.len() >= 7
-}
-
-test "a stranger's Hello is never answered with more bytes than it had" {
-    let ask = std.bytes.Bytes.new()
-    let answer = std.bytes.Bytes.new()
-    rampage.FromClient.encode(.Hello { version: rampage.PROTOCOL }, mut ask)
-    rampage.encode_challenge(std.u64.MAX, mut answer)
-    assert answer.len() <= ask.len()
+    if rampage.FromClient.decode(b) is .Some(.Move { .. }) { assert b.len() == 12 } else { assert true }
+    if rampage.FromServer.decode(b) is .Some(.Snapshot { .. }) { assert b.len() >= 15 } else { assert true }
 }
 
 test "sequence numbers compare across the wrap" {

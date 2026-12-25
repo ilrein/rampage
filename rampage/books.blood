@@ -1,0 +1,151 @@
+/// The books: which characters this zone owns, and what still has to be stored about them.
+///
+/// The rules that keep a character from being lost or copied live here, away from any database or
+/// socket. A character has at most one save under way. Nobody gets a character back before its last
+/// save is stored, so a quick logout and login can't bring back older belongings.
+namespace rampage
+
+/// What the books want from the database. Hand each one to it and report back what happened.
+pub enum Work {
+    Load { character: u64 },
+    /// `version` must be exactly one more than the stored one, or the save must be refused.
+    Save { character: u64, version: u64, data: Vec<u8> },
+}
+
+@derive(Copy, Eq, Show)
+priv enum Page { Loading, Online, Leaving }
+
+priv struct Book {
+    page: Page,
+    /// The version the database holds.
+    version: u64 = 0,
+    /// The save under way.
+    saving: Option<Vec<u8>> = .None,
+    /// The save after that. Only the newest matters.
+    next: Option<Vec<u8>> = .None,
+    /// Someone wants to log in as soon as this character is stored.
+    wanted: bool = false,
+    /// When a refused save is tried again; 0 when nothing waits.
+    retry_ns: u64 = 0,
+}
+
+pub struct Books {
+    /// Take these out and carry them out in order.
+    work: Vec<Work>,
+    priv pages: Map<u64, Book>,
+}
+
+priv const RETRY_SAVE_NS: u64 = 1_000_000_000
+
+pub fn Books.new() -> Books { Books { work: [], pages: Map.new() } }
+
+/// Whether everything is stored and nobody is online.
+pub fn Books.is_settled(b: Books) -> bool { b.pages.len() == 0 && b.work.len() == 0 }
+
+pub fn Books.is_online(b: Books, character: u64) -> bool {
+    if b.pages.get_view(character) is .Some(p) { p.page == .Online } else { false }
+}
+
+/// Asks for `character`. Answers `false` while they are online here: `leave` them first.
+pub fn Books.want(mut b: Books, character: u64) -> bool {
+    let page: Option<Page> = if b.pages.get_view(character) is .Some(p) { .Some(p.page) } else { .None }
+    match page {
+        .None => {
+            b.pages.insert(character, Book { page: .Loading })
+            b.work.push(.Load { character })
+            true
+        }
+        .Some(.Loading) => true
+        .Some(.Leaving) => {
+            b.edit(character) { mut p => p.wanted = true }
+            true
+        }
+        .Some(.Online) => false
+    }
+}
+
+priv fn Books.edit(mut b: Books, character: u64, f: |mut Book| -> ()) {
+    let .Some(p) = b.pages.remove(character) else { return }
+    f(mut p)
+    b.pages.insert(character, move p)
+}
+
+/// The database answered a `Load`: `version` is 0 for a character it has never stored.
+pub fn Books.loaded(mut b: Books, character: u64, version: u64) {
+    b.edit(character) { mut p =>
+        if p.page == .Loading {
+            p.page = .Online
+            p.version = version
+        }
+    }
+}
+
+/// The database couldn't answer a `Load`. The character is free to try again.
+pub fn Books.load_failed(mut b: Books, character: u64) { let _ = b.pages.remove(character) }
+
+/// Stores `data` soon. The player stays online.
+pub fn Books.save(mut b: Books, character: u64, move data: Vec<u8>) {
+    let .Some(p) = b.pages.remove(character) else { return }
+    if p.page != .Loading {
+        p.next = .Some(move data)
+        start_save(character, mut p, mut b.work)
+    }
+    b.pages.insert(character, move p)
+}
+
+/// Stores `data` and gives the character up once that is done.
+pub fn Books.leave(mut b: Books, character: u64, move data: Vec<u8>) {
+    b.edit(character) { mut p => if p.page == .Online { p.page = .Leaving } }
+    b.save(character, move data)
+}
+
+priv fn start_save(character: u64, mut p: Book, mut work: Vec<Work>) {
+    if p.saving is .Some(_) { return }
+    let .Some(data) = std.mem.replace(mut p.next, .None) else { return }
+    work.push(.Save { character, version: p.version + 1, data: data.clone() })
+    p.saving = .Some(move data)
+}
+
+/// The database stored the save under way.
+pub fn Books.saved(mut b: Books, character: u64) {
+    let .Some(p) = b.pages.remove(character) else { return }
+    if p.saving is .None {
+        b.pages.insert(character, move p)
+        return
+    }
+    p.version += 1
+    p.saving = .None
+    p.retry_ns = 0
+    start_save(character, mut p, mut b.work)
+    if p.page == .Leaving && p.saving is .None {
+        // Stored for good. Whoever was waiting reads it back from the database like anyone else.
+        if p.wanted { let _ = b.want(character) }
+        return
+    }
+    b.pages.insert(character, move p)
+}
+
+/// The database was out of reach. The same save is tried again in a second, by `tick`.
+pub fn Books.save_failed(mut b: Books, character: u64, now_ns: u64) {
+    b.edit(character) { mut p => if p.saving is .Some(_) { p.retry_ns = now_ns + RETRY_SAVE_NS } }
+}
+
+/// The database holds a newer version, so another zone owns this character now. Forget them here,
+/// and drop the player: whatever they did since isn't theirs to keep.
+pub fn Books.lost(mut b: Books, character: u64) { let _ = b.pages.remove(character) }
+
+/// Starts the retries that are due.
+pub fn Books.tick(mut b: Books, now_ns: u64) {
+    let due: Vec<u64> = []
+    b.pages.for_each { character, p =>
+        if p.retry_ns != 0 && p.retry_ns <= now_ns { due.push(character) }
+    }
+    for character in due {
+        let .Some(p) = b.pages.remove(character) else { continue }
+        p.retry_ns = 0
+        if p.saving is .Some(data) {
+            b.work.push(.Save { character, version: p.version + 1, data: data.clone() })
+        }
+        b.pages.insert(character, move p)
+    }
+}

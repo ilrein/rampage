@@ -1,106 +1,95 @@
-/// A headless client: enough to join, steer and watch. Bots and tests use it, and it documents
-/// what a real game client has to do.
+/// A headless client: enough to join, steer, talk and watch. Bots, tests and the browser gateway use
+/// it, and it documents what a real game client has to do.
 namespace rampage
 
 @derive(Copy, Eq, Show)
-pub enum Phase { Greeting, Joining, Playing }
+pub enum Phase { Joining, Playing, Over }
 
 pub struct Client {
     phase: Phase,
+    /// Why it's over.
+    why: Goodbye,
     entity: u32,
     /// The newest snapshot.
     tick: u32,
     acked: u32,
     seen: Vec<Seen>,
-    priv history: Vec<View>,
     snapshots: u64,
-    priv server: std.sys.SocketAddr,
-    priv token: u64,
+    /// Guaranteed messages, to and from the game.
+    mail: Reliable,
+    priv link: Link,
+    priv history: Vec<View>,
     priv seq: u32,
     priv heard_ns: u64,
-    priv asked_ns: u64,
-    priv rx: std.bytes.Bytes,
-    priv tx: std.bytes.Bytes,
+    priv plain: std.bytes.Bytes,
+    priv msg: std.bytes.Bytes,
 }
 
 priv const RETRY_NS: u64 = 250_000_000
-priv const LOST_NS: u64 = 3_000_000_000
+priv const LOST_NS: u64 = 5_000_000_000
 
-pub fn Client.new(server: std.sys.SocketAddr) -> Client {
+/// A client for the server at `server`, with what the login service handed out. `salt` is 8 bytes from
+/// `std.sys.Random`, new for every client.
+pub fn Client.new(server: std.sys.SocketAddr, move grant: Grant, salt: u64) -> Client {
     let history: Vec<View> = []
     for _ in 0..CLIENT_HISTORY { history.push(View {}) }
     Client {
-        history: move history,
-        phase: .Greeting, entity: 0, tick: 0, acked: 0, seen: [], snapshots: 0, server,
-        token: 0, seq: 0, heard_ns: 0, asked_ns: 0,
-        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+        mail: Reliable.new(grant.session.to_u32()),
+        phase: .Joining, why: .Left, entity: 0, tick: 0, acked: 0, seen: [], snapshots: 0,
+        link: Link.new(server, move grant, salt), history: move history, seq: 0, heard_ns: 0,
+        plain: std.bytes.Bytes.new(), msg: std.bytes.Bytes.new(),
     }
 }
 
 /// Where this client's own entity was in the newest snapshot.
 pub fn Client.me(c: Client) -> Option<Seen> {
-    for e in c.seen {
-        if e.id == c.entity { return .Some(e) }
-    }
+    for e in c.seen { if e.id == c.entity { return .Some(e) } }
     .None
 }
 
-/// Reads what arrived on `fd`, then sends `input` (or the next step of joining). Call it once
-/// per client tick. A packet that can't be sent counts as lost.
+/// Reads what arrived on `fd`, then sends `input`, or the request to join. Call it once per client
+/// tick. A packet that can't be sent counts as lost.
 pub fn Client.update(mut c: Client, fd: std.os.Fd, now_ns: u64, input: Input) needs { std.sys.Net } {
-    while true {
-        c.rx.clear()
-        let more = try { std.sys.Net.recv_from(fd, mut c.rx, 2048)?.addr == c.server } catch { std.sys.IoError { .. } => break }
-        if more { c.handle(now_ns) }
+    while c.link.receive(fd, mut c.plain) { c.handle(now_ns) }
+    if c.phase == .Playing && now_ns > c.heard_ns + LOST_NS {
+        c.phase = .Over
+        c.why = .TryAgainLater
     }
-    if c.phase == .Playing && now_ns > c.heard_ns + LOST_NS { c.phase = .Greeting }
     match c.phase {
+        .Joining => c.link.knock(fd, now_ns)
         .Playing => {
             c.seq = c.seq.wrapping_add(1)
-            FromClient.encode(.Move { token: c.token, ack: c.tick, input: Input { seq: c.seq, ..input } }, mut c.tx)
+            encode_move(c.tick, Input { seq: c.seq, ..input }, mut c.msg)
+            c.link.send(fd, c.msg)
+            c.msg.clear()
+            c.msg.push_byte(MSG_MAIL)
+            if c.mail.write(now_ns, 1100, mut c.msg) != 0 { c.link.send(fd, c.msg) }
         }
-        _ => {
-            if c.asked_ns != 0 && now_ns < c.asked_ns + RETRY_NS { return }
-            c.asked_ns = now_ns
-            let ask: FromClient = if c.phase == .Joining { .Join { token: c.token } } else { .Hello { version: PROTOCOL } }
-            ask.encode(mut c.tx)
-        }
+        .Over => {}
     }
-    c.post(fd)
 }
 
 pub fn Client.leave(mut c: Client, fd: std.os.Fd) needs { std.sys.Net } {
-    FromClient.encode(.Leave { token: c.token }, mut c.tx)
-    c.post(fd)
-    c.phase = .Greeting
-}
-
-priv fn Client.post(mut c: Client, fd: std.os.Fd) needs { std.sys.Net } {
-    let _ = try { std.sys.Net.send_to(fd, c.server, c.tx)? } catch { std.sys.IoError { .. } => 0 }
+    if c.phase == .Playing { c.link.send(fd, [MSG_LEAVE]) }
+    c.phase = .Over
+    c.why = .Left
 }
 
 priv fn Client.handle(mut c: Client, now_ns: u64) {
-    match FromServer.decode(c.rx) {
-        .Some(.Challenge { token }) if c.phase == .Greeting => {
-            c.token = token
-            c.phase = .Joining
-            c.asked_ns = 0
-        }
+    c.heard_ns = now_ns
+    match FromServer.decode(c.plain) {
         .Some(.Welcome { entity, .. }) if c.phase == .Joining => {
             c.entity = entity
             c.phase = .Playing
-            c.tick = 0
-            for v in mut c.history { v.tick = 0 }
-            c.heard_ns = now_ns
         }
         .Some(.Snapshot { tick, base, last_seq }) if c.phase == .Playing => {
             // Packets can arrive out of order; the newest wins.
             if c.tick != 0 && !newer(tick, c.tick) { return }
             let from = base.to_u64() % CLIENT_HISTORY
             let next: Option<View> = if base == 0 {
-                apply_snapshot(c.rx, [])
+                apply_snapshot(c.plain, [])
             } else if c.history[from].tick == base {
-                apply_snapshot(c.rx, c.history[from].seen)
+                apply_snapshot(c.plain, c.history[from].seen)
             } else {
                 .None
             }
@@ -110,8 +99,81 @@ priv fn Client.handle(mut c: Client, now_ns: u64) {
             c.seen = view.seen.clone()
             c.history[tick.to_u64() % CLIENT_HISTORY] = move view
             c.snapshots += 1
-            c.heard_ns = now_ns
+        }
+        .Some(.Mail) if c.phase == .Playing => { let _ = c.mail.read(now_ns, c.plain, 1) }
+        .Some(.Bye { why }) => {
+            c.phase = .Over
+            c.why = why
         }
         _ => {}
+    }
+}
+
+/// The connection by itself: it logs in, seals and opens, and leaves the messages to its owner. The
+/// browser gateway holds one of these per browser.
+pub struct Link {
+    priv server: std.sys.SocketAddr,
+    priv grant: Grant,
+    priv salt: u64,
+    /// Empty until the server challenges us, then the keys that follow from it.
+    priv line: Vec<Line>,
+    priv asked_ns: u64,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+}
+
+priv struct Line { cookie: u64, proof: [u8; 16], sealer: Sealer, opener: Opener }
+
+pub fn Link.new(server: std.sys.SocketAddr, move grant: Grant, salt: u64) -> Link {
+    Link { server, grant: move grant, salt, line: [], asked_ns: 0, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+}
+
+/// Asks to join, at most four times a second. Repeat it until the first message arrives.
+pub fn Link.knock(mut l: Link, fd: std.os.Fd, now_ns: u64) needs { std.sys.Net } {
+    if l.asked_ns != 0 && now_ns < l.asked_ns + RETRY_NS { return }
+    l.asked_ns = std.num.max(now_ns, 1)
+    l.ask(fd)
+}
+
+priv fn Link.ask(mut l: Link, fd: std.os.Fd) needs { std.sys.Net } {
+    if l.line.len() > 0 {
+        encode_login(l.line[0].cookie, l.salt, l.grant.ticket, l.line[0].proof, mut l.tx)
+    } else {
+        encode_hello(mut l.tx)
+    }
+    l.post(fd)
+}
+
+/// Seals and sends one message of at most `MAX_PAYLOAD` bytes. Does nothing before the server has
+/// answered.
+pub fn Link.send(mut l: Link, fd: std.os.Fd, msg: [u8]) needs { std.sys.Net } {
+    if l.line.len() > 0 && l.line[0].sealer.seal(msg, mut l.tx) { l.post(fd) }
+}
+
+priv fn Link.post(mut l: Link, fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try { std.sys.Net.send_to(fd, l.server, l.tx)? } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Puts the next message waiting on `fd` into `msg`; `false` when none is left.
+pub fn Link.receive(mut l: Link, fd: std.os.Fd, mut msg: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    loop {
+        l.rx.clear()
+        let ours = try { std.sys.Net.recv_from(fd, mut l.rx, 2048)?.addr == l.server } catch {
+            std.sys.IoError { .. } => break false
+        }
+        if !ours { continue() }
+        if Handshake.decode(l.rx) is .Some(.Challenge { cookie }) {
+            // The first challenge settles the keys. A later one is a duplicate, or a forgery.
+            if l.line.len() == 0 {
+                let k = SessionKeys.derive(l.grant.session, l.grant.secret, cookie, l.salt)
+                l.line.push(Line {
+                    cookie, proof: k.proof, sealer: Sealer.new(k.to_server, k.id), opener: Opener.new(k.to_client, k.id),
+                })
+                l.ask(fd)
+            }
+            continue()
+        }
+        if l.line.len() > 0 && l.line[0].opener.open(l.rx, mut msg) is .Some(_) { break true }
+        continue()
     }
 }

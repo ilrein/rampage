@@ -4,6 +4,8 @@ namespace rampage
 @derive(Copy, Eq, Show)
 pub struct Entity {
     id: u32 = 0,
+    /// The character a player controls, the same in every zone and after every login; 0 for others.
+    character: u64 = 0,
     /// The game decides what a kind means.
     kind: u16 = 0,
     hp: u16 = 0,
@@ -14,12 +16,26 @@ pub struct Entity {
     input: Input = Input {},
 }
 
+/// Something a game wants a player to hear. It arrives, in order within its lane, or the player is gone.
+pub struct Mail {
+    /// The entity id of the player.
+    to: u32,
+    lane: u64,
+    bytes: Vec<u8>,
+}
+
+/// Trades, loot and whatever else must not wait behind talk.
+pub const LANE_EVENTS: u64 = 0
+pub const LANE_CHAT: u64 = 1
+
 pub struct World {
     /// Packed, in no particular order. A game may change anything in place except `id`.
     entities: Vec<Entity>,
     /// Side length in millimetres. Positions are kept within `0..=size`.
     size: i32,
     tick: u32,
+    /// What the game has said since the last tick; the server delivers it.
+    mail: Vec<Mail>,
     priv slots: Map<u32, u64>,
     priv next_id: u32,
     priv cell: i32,
@@ -36,7 +52,7 @@ pub fn World.new(size: i32, want_cell: i32) -> World requires size > 0 && want_c
     let cell = std.num.max(want_cell, size / 256 + 1)
     let side = (size / cell).to_u64() + 1
     World {
-        entities: [], size, tick: 0, slots: Map.new(), next_id: 1, cell, side,
+        entities: [], size, tick: 0, mail: [], slots: Map.new(), next_id: 1, cell, side,
         starts: Vec.filled<u64>(side * side + 1, 0), items: [], homes: [],
     }
 }
@@ -59,6 +75,22 @@ pub fn World.despawn(mut w: World, id: u32) {
         w.slots.insert(moved.id, at)
     }
     w.entities.truncate(last)
+}
+
+/// Sends `bytes` to the player who controls entity `to`. Nobody hears it if that isn't a player.
+pub fn World.tell(mut w: World, to: u32, lane: u64, bytes: [u8])
+    requires lane < LANES && bytes.len() <= MAX_MESSAGE {
+    w.mail.push(Mail { to, lane, bytes: bytes.to_vec() })
+}
+
+/// Sends `bytes` to every player at most `radius` from `(x, y)`.
+pub fn World.tell_near(mut w: World, x: i32, y: i32, radius: i32, lane: u64, bytes: [u8])
+    requires lane < LANES && bytes.len() <= MAX_MESSAGE {
+    let near: Vec<Near> = []
+    w.near(x, y, radius, mut near)
+    for n in near {
+        if w.entities[n.at].character != 0 { w.tell(w.entities[n.at].id, lane, bytes) }
+    }
 }
 
 /// Where `id` sits in `entities` until the next spawn or despawn.

@@ -3,20 +3,26 @@
 namespace arena.bots
 
 
-priv fn play() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv const FIRST_BOT: u64 = 1_000_000
+priv const HELLO: [u8] = b"hello"
+
+priv fn play() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno } {
     let count = arena.server.number(0, 100)
     let seconds = arena.server.number(1, 10)
     let server = std.sys.SocketAddr.localhost(arena.server.number(2, 7777).to_u16())
+    let key = arena.server.shared_key()
     let dice = arena.Arena.new(7)
     let fds = Vec.new_linear<std.os.Fd>()
     let bots: Vec<rampage.Client> = []
     defer fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
-    for _ in 0..count {
+    for i in 0..count {
         let fd = std.sys.Net.socket(.V4, .Datagram)?
         fds.push_linear(move fd)
         std.sys.Net.set_nonblocking(fds[fds.len() - 1], true)?
-        bots.push(rampage.Client.new(server))
+        bots.push(rampage.Client.new(server, rampage.Login.mint(key, FIRST_BOT + i, rampage.unix_now() + 60)?))
     }
+    let heard: u64 = 0
     let end = std.sys.Clock.now() + seconds * 1_000_000_000
     while std.sys.Clock.now() < end {
         let now = std.sys.Clock.now()
@@ -26,7 +32,10 @@ priv fn play() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } 
                 dy: (dice.roll(255).to_i32() - 127).to_i8(),
                 buttons: dice.roll(2).to_u8(),
             }
+            // Now and then, someone says something.
+            if dice.roll(200) == 0 && bots[i].phase == .Playing { let _ = bots[i].mail.queue(rampage.LANE_CHAT, HELLO) }
             bots[i].update(fds[i], now, input)
+            while bots[i].mail.next() is .Some(_) { heard += 1 }
         }
         std.sys.Clock.sleep(std.time.millis(50))
     }
@@ -37,11 +46,14 @@ priv fn play() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } 
         snapshots += bots[i].snapshots
         bots[i].leave(fds[i])
     }
-    std.sys.Stdio.eprintln("bots: $playing of $count playing after $seconds s, $snapshots snapshots received")
+    std.sys.Stdio.eprintln("bots: $playing of $count playing after $seconds s, $snapshots snapshots and $heard lines of chat received")
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try { play()?; 0 } catch { e => { std.sys.Stdio.eprintln("bots: ${e.path}: ${e.kind}"); 1 } }
+        try { play()?; 0 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bots: $path: $kind"); 1 }
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("bots: no random bytes from the system"); 1 }
+        }
     }
 }

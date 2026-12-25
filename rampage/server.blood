@@ -3,13 +3,22 @@ namespace rampage
 
 /// How many players one job looks after.
 priv const SESSIONS_PER_JOB: u64 = 16
+/// What the game's own messages may use of a packet.
+priv const MAIL_BUDGET: u64 = 1100
+priv const SAVE_EVERY_S: u32 = 30
 
-/// The rules of one game. Rampage calls these on one thread, in a fixed order.
+/// The rules of one game. Rampage calls these on one thread, in a fixed order. They can't reach the
+/// network or a database, so they can never make the world wait.
 pub trait Game {
-    /// The entity a new player controls. Rampage gives it its id.
-    fn join(mut g: Self, w: World) -> Entity;
+    /// The entity `character` controls. `saved` is what `save` answered when they last left, or `None`
+    /// the first time. Rampage fills in `id` and `character`.
+    fn join(mut g: Self, w: World, character: u64, saved: Option<Vec<u8>>) -> Entity;
+    /// A message from the player who controls entity `from`. Players can send anything at all.
+    fn message(mut g: Self, mut w: World, from: u32, lane: u64, bytes: [u8]);
     /// Advances the world by one tick. Players' inputs are already in `w.entities[..].input`.
     fn tick(mut g: Self, mut w: World);
+    /// What to remember about `e`, a player's entity, until `join`.
+    fn save(g: Self, e: Entity) -> Vec<u8>;
 }
 
 @derive(Copy)
@@ -19,33 +28,34 @@ pub struct Config {
     world_size: i32 = 1_000_000,
     /// How far a player sees, in millimetres.
     view: i32 = 40_000,
-    max_players: u64 = 2000,
+    max_players: u64 = 5000,
     /// Seconds of silence after which a player is dropped.
     timeout_s: u32 = 5,
 }
 
+/// A player whose character is still being fetched. Everything is ready except who they are.
+priv struct Waiting { session: Session }
+
 priv struct Session {
-    token: u64,
+    id: u64,
+    sealer: Sealer,
+    opener: Opener,
     addr: std.sys.SocketAddr,
+    character: u64,
     entity: u32,
     heard: u32,
     /// The newest snapshot the client says it has.
     ack: u32 = 0,
     /// The view sent at tick `t` sits at `t % SERVER_HISTORY` until it is overwritten.
     history: Vec<View>,
+    mail: Reliable,
     sent: Stats = Stats {},
-}
-
-priv fn Session.new(token: u64, addr: std.sys.SocketAddr, entity: u32, heard: u32) -> Session {
-    let history: Vec<View> = []
-    for _ in 0..SERVER_HISTORY { history.push(View {}) }
-    Session { token, addr, entity, heard, history: move history }
 }
 
 @derive(Copy, Eq, Show)
 pub struct Stats {
     received: u64 = 0,
-    /// Datagrams that made no sense or carried a token that isn't their sender's.
+    /// Datagrams that made no sense or weren't sealed by a player's key.
     rejected: u64 = 0,
     snapshots: u64 = 0,
     bytes_sent: u64 = 0,
@@ -58,50 +68,73 @@ pub struct Server<G> {
     game: G,
     world: World,
     stats: Stats,
+    /// What to load and save. `Server.run` carries it out; a caller of `tick` does so itself.
+    books: Books,
     priv config: Config,
-    priv key: std.crypto.SipKey,
+    /// Shared with the login service.
+    priv key: [u8; 32],
+    /// Which server this is; a ticket is good for only one.
+    priv number: u32,
+    priv cookies: std.crypto.SipKey,
+    priv spent: SpentTickets,
     priv sessions: Vec<Session>,
-    /// Token to index in `sessions`. Tokens come from a keyed hash, so nobody can aim for collisions.
-    priv by_token: Map<u64, u64>,
+    priv waiting: Vec<Waiting>,
+    /// Session id to index in `sessions`. We picked the ids at random, so nobody can aim for collisions.
+    priv by_id: Map<u64, u64>,
+    priv by_entity: Map<u32, u64>,
     priv rx: std.bytes.Bytes,
+    priv plain: std.bytes.Bytes,
+    priv msg: std.bytes.Bytes,
     priv tx: std.bytes.Bytes,
 }
 
-pub fn Server.new<G>(move game: G, config: Config) -> Server<G> needs { std.sys.Random } fails { std.os.Errno } {
+/// A server that lets in whoever carries a ticket for server `number`, issued with `key`.
+pub fn Server.new<G>(move game: G, key: [u8; 32], number: u32, config: Config) -> Server<G> needs { std.sys.Random } fails { std.os.Errno } {
     Server<G> {
         game: move game,
         world: World.new(config.world_size, std.num.max(config.view / 2, 1)),
         stats: Stats {},
+        books: Books.new(),
         config,
-        key: std.crypto.SipKey.random()?,
+        key,
+        number,
+        cookies: std.crypto.SipKey.random()?,
+        spent: SpentTickets.new(),
         sessions: [],
-        by_token: Map.new(),
+        waiting: [],
+        by_id: Map.new(),
+        by_entity: Map.new(),
         rx: std.bytes.Bytes.new(),
+        plain: std.bytes.Bytes.new(),
+        msg: std.bytes.Bytes.new(),
         tx: std.bytes.Bytes.new(),
     }
 }
 
 pub fn Server.players<G>(s: Server<G>) -> u64 { s.sessions.len() }
 
-/// The token only `addr` can know: we send it there and nowhere else. Deriving it from a secret
-/// means a flood of `Hello`s costs us no memory.
-priv fn token_for(key: std.crypto.SipKey, addr: std.sys.SocketAddr) -> u64 {
-    let b = std.bytes.Bytes.with_capacity(18)
-    match addr {
-        .V4 { ip, port } => { b.push_u32_le(ip.bits()); b.push_u16_le(port) }
-        .V6 { ip, port, .. } => { b.push_u64_le(ip.hi); b.push_u64_le(ip.lo); b.push_u16_le(port) }
-    }
-    key.hash24(b)
+priv fn Server.waiting_for<G>(s: Server<G>, character: u64) -> Option<u64> {
+    s.waiting.find_index { w => w.session.character == character }
 }
 
-/// Sends `s.tx`. One unreachable player must never stop the server, so failures are counted.
-priv fn Server.post<G>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.SocketAddr) needs { std.sys.Net } {
-    let sent: Option<u64> = try { .Some(std.sys.Net.send_to(fd, addr, s.tx)?) } catch { std.sys.IoError { .. } => .None }
-    if sent is .Some(n) { s.stats.bytes_sent += n } else { s.stats.send_errors += 1 }
+priv fn Server.take_waiting<G>(mut s: Server<G>, i: u64) -> Option<Waiting> {
+    try { .Some(s.waiting.swap_remove(i)?) } catch { NotFound => .None }
+}
+
+priv fn Server.playing<G>(s: Server<G>, character: u64) -> Option<u64> {
+    s.sessions.find_index { p => p.character == character }
+}
+
+/// Sends `msg` to one player. An unreachable player must never stop the server, so failures are counted.
+priv fn Session.post(mut p: Session, fd: std.os.Fd, msg: [u8], mut tx: std.bytes.Bytes) needs { std.sys.Net } {
+    if !p.sealer.seal(msg, mut tx) { return }
+    let sent: Option<u64> = try { .Some(std.sys.Net.send_to(fd, p.addr, tx)?) } catch { std.sys.IoError { .. } => .None }
+    if sent is .Some(n) { p.sent.bytes_sent += n } else { p.sent.send_errors += 1 }
 }
 
 /// Handles the datagrams waiting on `fd`, up to a limit so a flood can't hold back the tick.
-pub fn Server.receive<G: Game>(mut s: Server<G>, fd: std.os.Fd) needs { std.sys.Net } {
+/// `unix_s` is the time of day, against which tickets expire.
+pub fn Server.receive<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64, unix_s: u64) needs { std.sys.Net } {
     let budget = 1000 + s.sessions.len() * 4
     for _ in 0..budget {
         s.rx.clear()
@@ -113,76 +146,201 @@ pub fn Server.receive<G: Game>(mut s: Server<G>, fd: std.os.Fd) needs { std.sys.
         } }
         let .Some(addr) = from else { continue }
         s.stats.received += 1
-        s.handle(fd, addr)
+        let fine = if sealed_session(s.rx) is .Some(id) { s.sealed(fd, addr, id, now_ns) } else { s.knock(fd, addr, unix_s) }
+        if !fine { s.stats.rejected += 1 }
     }
 }
 
-priv fn Server.handle<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.SocketAddr) needs { std.sys.Net } {
-    let expected = token_for(s.key, addr)
-    match FromClient.decode(s.rx) {
-        .Some(.Hello { version }) if version == PROTOCOL => {
-            encode_challenge(expected, mut s.tx)
-            s.post(fd, addr)
+/// The challenge for `addr`. We compute it instead of remembering it, so a flood of `Hello`s costs us
+/// no memory, and only someone who really receives at `addr` can answer it.
+priv fn cookie_for(key: std.crypto.SipKey, addr: std.sys.SocketAddr) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(18)
+    match addr {
+        .V4 { ip, port } => { b.push_u32_le(ip.bits()); b.push_u16_le(port) }
+        .V6 { ip, port, .. } => { b.push_u64_le(ip.hi); b.push_u64_le(ip.lo); b.push_u16_le(port) }
+    }
+    key.hash24(b)
+}
+
+/// Someone who has no session yet. Answers `false` for nonsense and for logins that don't add up.
+/// Those get no reply, and nothing is remembered about them.
+priv fn Server.knock<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.SocketAddr, unix_s: u64) -> bool needs { std.sys.Net } {
+    let cookie = cookie_for(s.cookies, addr)
+    let asked = std.mem.take(mut s.rx)
+    defer s.rx = move asked
+    match Handshake.decode(asked) {
+        .Some(.Hello { version }) => {
+            if version != PROTOCOL { return false }
+            encode_challenge(cookie, mut s.tx)
+            let sent: Option<u64> = try { .Some(std.sys.Net.send_to(fd, addr, s.tx)?) } catch { std.sys.IoError { .. } => .None }
+            if sent is .Some(n) { s.stats.bytes_sent += n } else { s.stats.send_errors += 1 }
+            true
         }
-        .Some(.Join { token }) if token == expected => s.join(fd, addr, token)
-        .Some(.Move { token, ack, input }) if token == expected => {
-            let .Some(i) = s.by_token.lookup(token) else { return }
-            s.sessions[i].heard = s.world.tick
+        .Some(.Login { cookie: answer, salt, ticket, proof }) => {
+            if answer != cookie { return false }
+            let .Some(t) = Ticket.open(s.key, s.number, unix_s, ticket) else { return false }
+            let keys = SessionKeys.derive(t.session, t.secret, cookie, salt)
+            if !keys.proves(proof) { return false }
+            s.log_in(fd, addr, t, keys, unix_s)
+        }
+        _ => false
+    }
+}
+
+/// Someone proved who they are.
+priv fn Server.log_in<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.SocketAddr, t: Ticket, keys: SessionKeys, unix_s: u64) -> bool needs { std.sys.Net } {
+    if s.by_id.lookup(t.session) is .Some(i) {
+        // Our Welcome was lost, so say it again.
+        s.welcome(fd, i)
+        return true
+    }
+    if (s.waiting.any { w => w.session.id == t.session }) { return true }
+    if !s.spent.spend(t, unix_s) { return false }
+    let session = Session.new(keys, addr, t.character)
+    if s.sessions.len() + s.waiting.len() >= s.config.max_players {
+        s.refuse(fd, move session, .Full)
+        return true
+    }
+    // The newest login wins: whoever had this character makes way, and is saved first.
+    if s.waiting_for(t.character) is .Some(i) {
+        if s.take_waiting(i) is .Some(old) { s.refuse(fd, move old.session, .LoggedInElsewhere) }
+    }
+    if s.playing(t.character) is .Some(i) { s.end(fd, i, .LoggedInElsewhere) }
+    let _ = s.books.want(t.character)
+    s.waiting.push(Waiting { session: move session })
+    true
+}
+
+/// Tells someone who isn't playing yet why they won't be.
+priv fn Server.refuse<G>(mut s: Server<G>, fd: std.os.Fd, move p: Session, why: Goodbye) needs { std.sys.Net } {
+    encode_bye(why, mut s.msg)
+    p.post(fd, s.msg, mut s.tx)
+}
+
+priv fn Session.new(keys: SessionKeys, addr: std.sys.SocketAddr, character: u64) -> Session {
+    let history: Vec<View> = []
+    for _ in 0..SERVER_HISTORY { history.push(View {}) }
+    Session {
+        id: keys.id, sealer: Sealer.new(keys.to_client, keys.id), opener: Opener.new(keys.to_server, keys.id),
+        addr, character, entity: 0, heard: 0, history: move history, mail: Reliable.new(keys.id.to_u32()),
+    }
+}
+
+priv fn Server.welcome<G>(mut s: Server<G>, fd: std.os.Fd, i: u64) needs { std.sys.Net } {
+    encode_welcome(s.sessions[i].entity, s.config.tick_hz, s.world.size, mut s.msg)
+    s.sessions[i].post(fd, s.msg, mut s.tx)
+}
+
+/// A packet that claims to belong to session `id`. Answers `false` if it doesn't.
+priv fn Server.sealed<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.SocketAddr, id: u64, now_ns: u64) -> bool needs { std.sys.Net } {
+    let .Some(i) = s.by_id.lookup(id) else { return false }
+    let .Some(opened) = s.sessions[i].opener.open(s.rx, mut s.plain) else { return false }
+    // The seal proves who sent it, so a phone that changed networks simply goes on from there.
+    if opened.newest { s.sessions[i].addr = addr }
+    s.sessions[i].heard = s.world.tick
+    match FromClient.decode(s.plain) {
+        .Some(.Move { ack, input }) => {
             if newer(ack, s.sessions[i].ack) { s.sessions[i].ack = ack }
-            let .Some(at) = s.world.find(s.sessions[i].entity) else { return }
+            let .Some(at) = s.world.find(s.sessions[i].entity) else { return true }
             if newer(input.seq, s.world.entities[at].input.seq) { s.world.entities[at].input = input }
         }
-        .Some(.Leave { token }) if token == expected => {
-            if s.by_token.lookup(token) is .Some(i) { s.drop_session(i) }
+        .Some(.Mail) => {
+            let fine = s.sessions[i].mail.read(now_ns, s.plain, 1)
+            let from = s.sessions[i].entity
+            while s.sessions[i].mail.next() is .Some(m) { s.game.message(mut s.world, from, m.lane, m.body) }
+            return fine
         }
-        _ => s.stats.rejected += 1
+        .Some(.Leave) => s.end(fd, i, .Left)
+        .None => return false
     }
+    true
 }
 
-priv fn Server.join<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.SocketAddr, token: u64) needs { std.sys.Net } {
-    // A repeated Join means our Welcome was lost, so answer it again.
-    let known = s.by_token.lookup(token)
-    if known is .None {
-        if s.sessions.len() >= s.config.max_players { return }
-        let e = s.game.join(s.world)
-        let entity = s.world.spawn(e)
-        s.by_token.insert(token, s.sessions.len())
-        s.sessions.push(Session.new(token, addr, entity, s.world.tick))
-    }
-    let i = known ?? (s.sessions.len() - 1)
-    // A client that restarted counts its inputs from zero again.
-    if s.world.find(s.sessions[i].entity) is .Some(at) { s.world.entities[at].input = Input {} }
-    s.sessions[i].ack = 0
-    for v in mut s.sessions[i].history { v.tick = 0 }
-    encode_welcome(s.sessions[i].entity, s.config.tick_hz, mut s.tx)
-    s.post(fd, addr)
-}
-
-priv fn Server.drop_session<G>(mut s: Server<G>, i: u64) {
+/// Ends session `i`: the character leaves the world and is stored.
+priv fn Server.end<G: Game>(mut s: Server<G>, fd: std.os.Fd, i: u64, why: Goodbye) needs { std.sys.Net } {
+    encode_bye(why, mut s.msg)
+    s.sessions[i].post(fd, s.msg, mut s.tx)
     let gone = try { s.sessions.swap_remove(i)? } catch { NotFound => return }
+    if s.world.find(gone.entity) is .Some(at) {
+        let e = s.world.entities[at]
+        s.books.leave(gone.character, s.game.save(e))
+    }
     s.world.despawn(gone.entity)
-    let _ = s.by_token.remove(gone.token)
-    if i < s.sessions.len() { s.by_token.insert(s.sessions[i].token, i) }
+    let _ = s.by_id.remove(gone.id)
+    let _ = s.by_entity.remove(gone.entity)
+    if i < s.sessions.len() {
+        s.by_id.insert(s.sessions[i].id, i)
+        s.by_entity.insert(s.sessions[i].entity, i)
+    }
 }
 
-/// Runs one tick: drop silent players, apply the game's rules, send everyone what they can see.
-/// Snapshots are built and sent on every core; the game itself always runs on one.
-pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks } {
+/// The database answered: `character` was last stored as `data`, at `version` (0 and `None` for a
+/// character it has never seen). The player who asked for them enters the world.
+pub fn Server.loaded<G: Game>(mut s: Server<G>, fd: std.os.Fd, character: u64, version: u64, move data: Option<Vec<u8>>) needs { std.sys.Net } {
+    s.books.loaded(character, version)
+    let .Some(w) = s.waiting_for(character) else {
+        // They gave up. Put the character back as it was.
+        s.books.leave(character, (move data) ?? [])
+        return
+    }
+    let .Some(who) = s.take_waiting(w) else { return }
+    let e = s.game.join(s.world, character, data)
+    let entity = s.world.spawn(Entity { character, input: Input {}, ..e })
+    let i = s.sessions.len()
+    s.by_id.insert(who.session.id, i)
+    s.by_entity.insert(entity, i)
+    let Waiting { session } = move who
+    session.entity = entity
+    session.heard = s.world.tick
+    s.sessions.push(move session)
+    s.welcome(fd, i)
+}
+
+/// The database can't be reached, so nobody can log in as `character` for now.
+pub fn Server.load_failed<G>(mut s: Server<G>, fd: std.os.Fd, character: u64) needs { std.sys.Net } {
+    s.books.load_failed(character)
+    let .Some(w) = s.waiting_for(character) else { return }
+    if s.take_waiting(w) is .Some(who) { s.refuse(fd, move who.session, .TryAgainLater) }
+}
+
+/// The database holds a newer version of `character`: another server owns them now.
+pub fn Server.lost<G: Game>(mut s: Server<G>, fd: std.os.Fd, character: u64) needs { std.sys.Net } {
+    s.books.lost(character)
+    if s.playing(character) is .Some(i) { s.end(fd, i, .LoggedInElsewhere) }
+}
+
+/// Runs one tick: drop silent players, apply the game's rules, send everyone what they can see and
+/// what the game told them. Packets are built and sent on every core; the game always runs on one.
+pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs { std.sys.Net, std.tasks.Tasks } {
     s.world.tick = s.world.tick.wrapping_add(1)
     // Tick 0 means "none" on the wire.
     if s.world.tick == 0 { s.world.tick = 1 }
     let patience = s.config.timeout_s * s.config.tick_hz.to_u32()
     let i: u64 = 0
     while i < s.sessions.len() {
-        if s.world.tick.wrapping_sub(s.sessions[i].heard) > patience { s.drop_session(i) } else { i += 1 }
+        if s.world.tick.wrapping_sub(s.sessions[i].heard) > patience { s.end(fd, i, .Left) } else { i += 1 }
     }
     s.game.tick(mut s.world)
     s.world.reindex()
+    for m in std.mem.take(mut s.world.mail) {
+        let .Some(p) = s.by_entity.lookup(m.to) else { continue }
+        // A player who lets this much pile up can't be kept up to date.
+        if s.sessions[p].mail.queue(m.lane, m.bytes) is .Full { s.end(fd, p, .TryAgainLater) }
+    }
+    s.save_some()
+    s.books.tick(now_ns)
+
     let world: view World = s.world
     let view_mm = s.config.view
     std.tasks.par_for_chunks_mut(mut s.sessions.view_of_mut(), SESSIONS_PER_JOB) { _job, mut batch =>
         let scratch = Scratch.new()
-        for p in mut batch { p.send_snapshot(world, view_mm, fd, mut scratch) }
+        let msg = std.bytes.Bytes.with_capacity(MAX_DATAGRAM)
+        for p in mut batch {
+            p.send_snapshot(world, view_mm, fd, mut scratch, mut msg)
+            msg.clear()
+            msg.push_byte(MSG_MAIL)
+            if p.mail.write(now_ns, MAIL_BUDGET, mut msg) != 0 { p.post(fd, msg, mut scratch.tx) }
+        }
     }
     for p in mut s.sessions {
         s.stats.snapshots += p.sent.snapshots
@@ -192,7 +350,24 @@ pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd) needs { std.sys.Net
     }
 }
 
-priv fn Session.send_snapshot(mut p: Session, w: World, view_mm: i32, fd: std.os.Fd, mut s: Scratch) needs { std.sys.Net } {
+/// Stores every player twice a minute, a few on each tick, in case the server dies.
+priv fn Server.save_some<G: Game>(mut s: Server<G>) {
+    let every = SAVE_EVERY_S * s.config.tick_hz.to_u32()
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].entity.wrapping_add(s.world.tick) % every != 0 { continue }
+        if s.world.find(s.sessions[i].entity) is .Some(at) {
+            let e = s.world.entities[at]
+            s.books.save(s.sessions[i].character, s.game.save(e))
+        }
+    }
+}
+
+/// Saves and says goodbye to everyone. Carry out `books.work` until `books.is_settled()` before exiting.
+pub fn Server.shut_down<G: Game>(mut s: Server<G>, fd: std.os.Fd) needs { std.sys.Net } {
+    while s.sessions.len() > 0 { s.end(fd, s.sessions.len() - 1, .TryAgainLater) }
+}
+
+priv fn Session.send_snapshot(mut p: Session, w: World, view_mm: i32, fd: std.os.Fd, mut s: Scratch, mut msg: std.bytes.Bytes) needs { std.sys.Net } {
     let .Some(me) = w.find(p.entity) else { return }
     let eye = w.entities[me]
     w.near(eye.x, eye.y, view_mm, mut s.near)
@@ -214,43 +389,11 @@ priv fn Session.send_snapshot(mut p: Session, w: World, view_mm: i32, fd: std.os
     let next = std.mem.replace(mut p.history[slot], View {})
     let from = p.ack.to_u64() % SERVER_HISTORY
     if p.ack != 0 && from != slot && p.history[from].tick == p.ack {
-        encode_snapshot(w.tick, eye.input.seq, p.history[from], mut s, mut next)
+        encode_snapshot(w.tick, eye.input.seq, p.history[from], mut s, mut msg, mut next)
     } else {
-        encode_snapshot(w.tick, eye.input.seq, View {}, mut s, mut next)
+        encode_snapshot(w.tick, eye.input.seq, View {}, mut s, mut msg, mut next)
     }
     p.history[slot] = move next
     p.sent.snapshots += 1
-    let sent: Option<u64> = try { .Some(std.sys.Net.send_to(fd, p.addr, s.tx)?) } catch { std.sys.IoError { .. } => .None }
-    if sent is .Some(n) { p.sent.bytes_sent += n } else { p.sent.send_errors += 1 }
-}
-
-/// Serves on `fd`, a non-blocking UDP socket, for `ticks` ticks, or until the process ends when
-/// `ticks` is `None`.
-pub fn Server.run<G: Game>(mut s: Server<G>, fd: std.os.Fd, ticks: Option<u64>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let step: u64 = 1_000_000_000 / s.config.tick_hz.to_u64()
-    let poller = std.sys.Poll.open()?
-    defer std.sys.Poll.close(mut poller)?
-    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    let events: Vec<std.sys.PollEvent> = []
-    let due = std.sys.Clock.now() + step
-    let done: u64 = 0
-    while ticks is .None || done < (ticks ?? 0) {
-        let now = std.sys.Clock.now()
-        if now < due {
-            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(due - now))?
-            s.receive(fd)
-            continue
-        }
-        s.receive(fd)
-        s.tick(fd)
-        done += 1
-        due += step
-        // After a long stall, skip what was missed instead of racing through it.
-        let after = std.sys.Clock.now()
-        if after > due + step * 5 {
-            s.stats.skipped += (after - due) / step
-            due = after + step
-        }
-    }
+    p.post(fd, msg, mut s.tx)
 }

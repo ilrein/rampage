@@ -40,10 +40,42 @@ pub fn Arena.populate(mut g: Arena, mut w: rampage.World, count: u64) {
     }
 }
 
+/// How far a voice carries, in millimetres.
+priv const EARSHOT: i32 = 30_000
+priv const LONGEST_LINE: u64 = 200
+
 impl rampage.Game for Arena {
-    fn join(mut g: Self, w: rampage.World) -> rampage.Entity {
+    fn join(mut g: Self, w: rampage.World, _character: u64, saved: Option<Vec<u8>>) -> rampage.Entity {
+        if saved is .Some(d) {
+            if d.len() == 10 {
+                return rampage.Entity {
+                    kind: PLAYER,
+                    x: std.bytes.load_u32_le(d, 0).to_i32(),
+                    y: std.bytes.load_u32_le(d, 4).to_i32(),
+                    hp: std.num.max(std.bytes.load_u16_le(d, 8), 1),
+                }
+            }
+        }
         let (x, y) = g.place(w.size)
         rampage.Entity { kind: PLAYER, hp: FULL_HP, x, y }
+    }
+
+    fn save(_g: Self, e: rampage.Entity) -> Vec<u8> {
+        let d: Vec<u8> = []
+        d.push_u32_le(e.x.to_u32())
+        d.push_u32_le(e.y.to_u32())
+        d.push_u16_le(e.hp)
+        d
+    }
+
+    /// Chat: whoever is in earshot hears it, with the speaker's entity id in front.
+    fn message(mut _g: Self, mut w: rampage.World, from: u32, lane: u8, bytes: [u8]) {
+        if lane != rampage.LANE_CHAT || bytes.len() == 0 || bytes.len() > LONGEST_LINE { return }
+        let .Some(at) = w.find(from) else { return }
+        let line: Vec<u8> = []
+        line.push_u32_le(from)
+        for b in bytes { line.push(b) }
+        w.tell_near(w.entities[at].x, w.entities[at].y, EARSHOT, rampage.LANE_CHAT, line)
     }
 
     fn tick(mut g: Self, mut w: rampage.World) {

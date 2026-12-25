@@ -1,14 +1,75 @@
-/// The wire format. One datagram holds one message: a tag byte, then little-endian fields.
-/// Everything here reads bytes that anyone on the internet may have sent, so `decode` answers
-/// `None` for whatever it doesn't recognise and never traps.
+/// The wire format, version 3. Everything here reads bytes that anyone on the internet may have sent,
+/// so decoders answer `None` for whatever they don't recognise and never trap.
+///
+/// A connection starts in the clear: `Hello`, `Challenge` and `Login` (see ticket.blood for why). From
+/// then on every datagram is sealed (seal.blood), and the first byte of the message inside says what it
+/// is. Numbers are little-endian.
 namespace rampage
 
-pub const PROTOCOL: u16 = 2
+pub const PROTOCOL: u16 = 3
 /// Fits the smallest path MTU we care about (IPv6's 1280) with room for the headers.
 pub const MAX_DATAGRAM: u64 = 1200
-/// `Hello` is padded to the size of `Challenge`, so a forged source address gains an attacker
+/// What is left of a datagram for the message inside.
+pub const MAX_PAYLOAD: u64 = MAX_DATAGRAM - SEAL_OVERHEAD
+
+/// `Hello` is padded to be longer than `Challenge`, so a forged source address gains an attacker
 /// nothing: we never answer a stranger with more bytes than they sent.
 priv const HELLO_BYTES: u64 = 13
+priv const LOGIN_BYTES: u64 = 134
+
+/// What is sent before there are keys. Only the ticket in a `Login` says who someone is.
+@derive(Copy)
+pub enum Handshake {
+    Hello { version: u16 },
+    Challenge { cookie: u64 },
+    Login { cookie: u64, salt: u64, ticket: [u8; 101], proof: [u8; 16] },
+}
+
+pub fn encode_hello(mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_byte(1)
+    out.push_u16_le(PROTOCOL)
+    while out.len() < HELLO_BYTES { out.push_byte(0) }
+}
+
+pub fn encode_challenge(cookie: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_byte(17)
+    out.push_u64_le(cookie)
+}
+
+pub fn encode_login(cookie: u64, salt: u64, ticket: [u8], proof: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_byte(2)
+    out.push_u64_le(cookie)
+    out.push_u64_le(salt)
+    out.push_bytes(ticket)
+    out.push_bytes(proof)
+}
+
+pub fn Handshake.decode(d: [u8]) -> Option<Handshake> {
+    let n = d.len()
+    if n == HELLO_BYTES && d[0] == 1 { return .Some(.Hello { version: std.bytes.load_u16_le(d, 1) }) }
+    if n == 9 && d[0] == 17 { return .Some(.Challenge { cookie: std.bytes.load_u64_le(d, 1) }) }
+    if n == LOGIN_BYTES && d[0] == 2 {
+        let ticket: [u8; 101] = [0; 101]
+        let proof: [u8; 16] = [0; 16]
+        for i in 0..TICKET_BYTES { ticket[i] = d[17 + i] }
+        for i in 0..16u64 { proof[i] = d[17 + TICKET_BYTES + i] }
+        return .Some(.Login {
+            cookie: std.bytes.load_u64_le(d, 1), salt: std.bytes.load_u64_le(d, 9), ticket, proof,
+        })
+    }
+    .None
+}
+
+pub const MSG_MOVE: u8 = 3
+pub const MSG_LEAVE: u8 = 4
+/// Guaranteed messages, in either direction; see `reliable.blood`.
+pub const MSG_MAIL: u8 = 5
+pub const MSG_WELCOME: u8 = 18
+pub const MSG_SNAPSHOT: u8 = 19
+pub const MSG_BYE: u8 = 20
 
 /// What a player holds down. Sent every client tick, so a lost packet is repaired by the next.
 @derive(Copy, Eq, Show)
@@ -30,103 +91,89 @@ pub struct Seen {
     y: i32,
 }
 
+/// Why the server ended a session.
 @derive(Copy, Eq, Show)
-pub enum FromClient {
-    Hello { version: u16 },
-    Join { token: u64 },
-    /// `ack` is the tick of the newest snapshot the client has, 0 for none.
-    Move { token: u64, ack: u32, input: Input },
-    Leave { token: u64 },
+pub enum Goodbye { Left, LoggedInElsewhere, TryAgainLater, Full }
+
+pub fn Goodbye.code(g: Goodbye) -> u8 {
+    match g { .Left => 0, .LoggedInElsewhere => 1, .TryAgainLater => 2, .Full => 3 }
 }
 
 @derive(Copy, Eq, Show)
 pub enum FromServer {
-    Challenge { token: u64 },
-    Welcome { entity: u32, tick_hz: u16 },
+    /// The entity the player controls, and the side of the world in millimetres.
+    Welcome { entity: u32, tick_hz: u16, size: i32 },
     /// Only the header: `apply_snapshot` reads the rest, given the view at tick `base`.
     Snapshot { tick: u32, base: u32, last_seq: u32 },
+    Mail,
+    Bye { why: Goodbye },
 }
 
-pub fn FromClient.encode(m: FromClient, mut out: std.bytes.Bytes) {
+@derive(Copy, Eq, Show)
+pub enum FromClient {
+    /// `ack` is the tick of the newest snapshot the client has, 0 for none.
+    Move { ack: u32, input: Input },
+    Mail,
+    Leave,
+}
+
+pub fn encode_move(ack: u32, input: Input, mut out: std.bytes.Bytes) {
     out.clear()
-    match m {
-        .Hello { version } => {
-            out.push_byte(1)
-            out.push_u16_le(version)
-            while out.len() < HELLO_BYTES { out.push_byte(0) }
-        }
-        .Join { token } => {
-            out.push_byte(2)
-            out.push_u64_le(token)
-        }
-        .Move { token, ack, input } => {
-            out.push_byte(3)
-            out.push_u64_le(token)
-            out.push_u32_le(ack)
-            out.push_u32_le(input.seq)
-            out.push_byte(input.dx.to_u8())
-            out.push_byte(input.dy.to_u8())
-            out.push_byte(input.buttons)
-        }
-        .Leave { token } => {
-            out.push_byte(4)
-            out.push_u64_le(token)
-        }
-    }
+    out.push_byte(MSG_MOVE)
+    out.push_u32_le(ack)
+    out.push_u32_le(input.seq)
+    out.push_byte(input.dx.to_u8())
+    out.push_byte(input.dy.to_u8())
+    out.push_byte(input.buttons)
 }
 
 pub fn FromClient.decode(d: [u8]) -> Option<FromClient> {
-    let n = d.len()
-    if n == 0 { return .None }
-    let tag = d[0]
-    if tag == 1 && n == HELLO_BYTES {
-        .Some(.Hello { version: std.bytes.load_u16_le(d, 1) })
-    } else if tag == 2 && n == 9 {
-        .Some(.Join { token: std.bytes.load_u64_le(d, 1) })
-    } else if tag == 3 && n == 20 {
+    if d.len() == 0 { return .None }
+    if d[0] == MSG_MOVE && d.len() == 12 {
         let input = Input {
-            seq: std.bytes.load_u32_le(d, 13),
-            dx: d[17].to_i8(),
-            dy: d[18].to_i8(),
-            buttons: d[19],
+            seq: std.bytes.load_u32_le(d, 5), dx: d[9].to_i8(), dy: d[10].to_i8(), buttons: d[11],
         }
-        .Some(.Move { token: std.bytes.load_u64_le(d, 1), ack: std.bytes.load_u32_le(d, 9), input })
-    } else if tag == 4 && n == 9 {
-        .Some(.Leave { token: std.bytes.load_u64_le(d, 1) })
-    } else {
-        .None
+        return .Some(.Move { ack: std.bytes.load_u32_le(d, 1), input })
     }
+    if d[0] == MSG_MAIL { return .Some(.Mail) }
+    if d[0] == MSG_LEAVE && d.len() == 1 { return .Some(.Leave) }
+    .None
 }
 
-pub fn encode_challenge(token: u64, mut out: std.bytes.Bytes) {
+pub fn encode_welcome(entity: u32, tick_hz: u16, size: i32, mut out: std.bytes.Bytes) {
     out.clear()
-    out.push_byte(17)
-    out.push_u64_le(token)
-}
-
-pub fn encode_welcome(entity: u32, tick_hz: u16, mut out: std.bytes.Bytes) {
-    out.clear()
-    out.push_byte(18)
+    out.push_byte(MSG_WELCOME)
     out.push_u32_le(entity)
     out.push_u16_le(tick_hz)
+    out.push_u32_le(size.to_u32())
+}
+
+pub fn encode_bye(why: Goodbye, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_byte(MSG_BYE)
+    out.push_byte(why.code())
 }
 
 pub fn FromServer.decode(d: [u8]) -> Option<FromServer> {
     let n = d.len()
     if n == 0 { return .None }
-    let tag = d[0]
-    if tag == 17 && n == 9 {
-        return .Some(.Challenge { token: std.bytes.load_u64_le(d, 1) })
+    if d[0] == MSG_WELCOME && n == 11 {
+        return .Some(.Welcome {
+            entity: std.bytes.load_u32_le(d, 1), tick_hz: std.bytes.load_u16_le(d, 5), size: std.bytes.load_u32_le(d, 7).to_i32(),
+        })
     }
-    if tag == 18 && n == 7 {
-        return .Some(.Welcome { entity: std.bytes.load_u32_le(d, 1), tick_hz: std.bytes.load_u16_le(d, 5) })
-    }
-    if tag == 19 && n >= 15 {
+    if d[0] == MSG_SNAPSHOT && n >= 15 {
         return .Some(.Snapshot {
             tick: std.bytes.load_u32_le(d, 1),
             base: std.bytes.load_u32_le(d, 5),
             last_seq: std.bytes.load_u32_le(d, 9),
         })
+    }
+    if d[0] == MSG_MAIL { return .Some(.Mail) }
+    if d[0] == MSG_BYE && n == 2 {
+        for why in [Goodbye.Left, .LoggedInElsewhere, .TryAgainLater, .Full] {
+            if why.code() == d[1] { return .Some(.Bye { why }) }
+        }
     }
     .None
 }
