@@ -200,38 +200,40 @@ function drawGround(cx, cy) {
   g.fillStyle = "#23372f";
   g.fillRect(0, 0, width, height);
   const TILE = 5;
+  const size = TILE * scale;
+  const tiles = [];
   for (let ty = Math.floor(y0 / TILE); ty * TILE < y1; ty++) {
     for (let tx = Math.floor(x0 / TILE); tx * TILE < x1; tx++) {
       const px = (tx * TILE - x0) * scale, py = (ty * TILE - y0) * scale;
-      if (tx < 0 || ty < 0) { // beyond the world's edge
-        g.fillStyle = "#14211c";
-        g.fillRect(px, py, TILE * scale + 1, TILE * scale + 1);
-        continue;
+      const outside = tx < 0 || ty < 0; // beyond the world's edge
+      if (outside || (tx + ty) % 2) {
+        g.fillStyle = outside ? "#14211c" : "#263c33";
+        g.fillRect(px, py, size + 1, size + 1);
       }
-      if ((tx + ty) % 2) {
-        g.fillStyle = "#263c33";
-        g.fillRect(px, py, TILE * scale + 1, TILE * scale + 1);
-      }
-      const kind = grain(tx, ty, 1);
-      const gx = px + grain(tx, ty, 2) * TILE * scale, gy = py + grain(tx, ty, 3) * TILE * scale;
-      if (kind < 0.35) { // grass
-        g.strokeStyle = "#3f6350";
-        g.lineWidth = Math.max(1, scale * 0.08);
+      if (!outside) tiles.push([tx, ty, px, py]);
+    }
+  }
+  // What grows on a tile may stick out over the next, so it's drawn after all of them.
+  for (const [tx, ty, px, py] of tiles) {
+    const kind = grain(tx, ty, 1);
+    const gx = px + grain(tx, ty, 2) * size, gy = py + grain(tx, ty, 3) * size;
+    if (kind < 0.35) { // grass
+      g.strokeStyle = "#3f6350";
+      g.lineWidth = Math.max(1, scale * 0.08);
+      g.beginPath();
+      for (const lean of [-0.3, 0, 0.3]) { g.moveTo(gx, gy); g.lineTo(gx + lean * scale, gy - 0.5 * scale); }
+      g.stroke();
+    } else if (kind < 0.42) { // a stone
+      g.fillStyle = "#4a5a52";
+      g.beginPath();
+      g.ellipse(gx, gy, (0.3 + kind) * scale, 0.35 * scale, kind * 40, 0, 7);
+      g.fill();
+    } else if (kind < 0.47) { // flowers
+      g.fillStyle = kind < 0.445 ? "#d9a5b3" : "#d8cf9a";
+      for (let i = 0; i < 3; i++) {
         g.beginPath();
-        for (const lean of [-0.3, 0, 0.3]) { g.moveTo(gx, gy); g.lineTo(gx + lean * scale, gy - 0.5 * scale); }
-        g.stroke();
-      } else if (kind < 0.42) { // a stone
-        g.fillStyle = "#4a5a52";
-        g.beginPath();
-        g.ellipse(gx, gy, (0.3 + kind) * scale, 0.35 * scale, kind * 40, 0, 7);
+        g.arc(gx + (grain(tx, ty, 10 + i) - 0.5) * scale * 1.4, gy + (grain(tx, ty, 20 + i) - 0.5) * scale * 1.4, 0.12 * scale, 0, 7);
         g.fill();
-      } else if (kind < 0.47) { // flowers
-        g.fillStyle = kind < 0.445 ? "#d9a5b3" : "#d8cf9a";
-        for (let i = 0; i < 3; i++) {
-          g.beginPath();
-          g.arc(gx + (grain(tx, ty, 10 + i) - 0.5) * scale * 1.4, gy + (grain(tx, ty, 20 + i) - 0.5) * scale * 1.4, 0.12 * scale, 0, 7);
-          g.fill();
-        }
       }
     }
   }

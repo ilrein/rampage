@@ -54,4 +54,7 @@ kbd.wide { margin-left: 14px; padding-inline: 14px; }
 #stick i { position: absolute; left: 50%; top: 50%; width: 56px; height: 56px; margin: -28px; border-radius: 50%; background: #f1ecd9b3; }
 #strike { position: fixed; right: max(28px, env(safe-area-inset-right)); bottom: max(52px, env(safe-area-inset-bottom)); width: 100px; height: 100px; border: 0; border-radius: 50%; background: var(--hurt); color: #fff; font: inherit; font-weight: 700; touch-action: none; }
 #strike:active, #strike.on { filter: brightness(1.25); }
+@media (max-width: 560px) {
+  #line { top: calc(max(20px, env(safe-area-inset-top)) + 76px); right: auto; left: max(20px, env(safe-area-inset-left)); }
+}
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
