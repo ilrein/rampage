@@ -1,0 +1,322 @@
+/// `Outbox` and `Inbox` over a link that loses, reorders and repeats packets.
+namespace rampage.tests
+
+priv const STEP_NS: u64 = 50_000_000
+
+priv struct Flight {
+    lands: u64,
+    bytes: std.bytes.Bytes,
+}
+
+/// A message that says which one it is, padded to a length that varies.
+priv fn numbered(n: u32, len: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_le(n)
+    while body.len() < len { body.push_byte(n.to_u8()) }
+    body
+}
+
+/// Puts `bytes` in the air: maybe not at all, maybe twice, each copy landing up to 5 steps later.
+priv fn launch(mut air: Vec<Flight>, mut t: std.Tape, step: u64, lossy: bool, bytes: std.bytes.Bytes) {
+    if !lossy {
+        air.push(Flight { lands: step + 1, bytes: bytes.clone() })
+        return
+    }
+    if t.pick(3) == 0 { return }
+    let copies: u64 = if t.pick(4) == 0 { 2 } else { 1 }
+    for _ in 0..copies { air.push(Flight { lands: step + 1 + t.pick(5), bytes: bytes.clone() }) }
+}
+
+priv fn deliver(mut outbox: rampage.Outbox, now_ns: u64, mut inbox: rampage.Inbox) {
+    let b = std.bytes.Bytes.new()
+    let _ = outbox.write(now_ns, rampage.MAX_DATAGRAM, mut b)
+    if b.len() > 0 { assert inbox.read(b, 0) == .Some(b.len()) }
+}
+
+test "every message arrives once and in order through loss, reordering and duplicates" (seed: u64, mut t: std.Tape) {
+    // Starting just below 2^32 takes the sequence numbers across the wrap.
+    let first = std.u32.MAX - t.pick(40).to_u32()
+    let outbox = rampage.Outbox.new(first)
+    let inbox = rampage.Inbox.new(first)
+    let there: Vec<Flight> = []
+    let back: Vec<Flight> = []
+    let sent: Vec<u32> = [0, 0, 0, 0]
+    let got: Vec<u32> = [0, 0, 0, 0]
+    let b = std.bytes.Bytes.new()
+    for step in 0..600u64 {
+        let now = step * STEP_NS
+        let lossy = step < 200
+        if step < 100 {
+            for _ in 0..t.pick(4) {
+                let lane = t.pick(rampage.LANES)
+                assert outbox.send(lane, numbered(sent[lane], 4 + t.pick(300))) == .Yes
+                sent[lane] += 1
+            }
+        }
+        let budget = 400 + t.pick(800)
+        b.clear()
+        let wrote = outbox.write(now, budget, mut b)
+        assert wrote == b.len() && wrote <= budget
+        if wrote > 0 { launch(mut there, mut t, step, lossy, b) }
+
+        // Landing in a random order within the step.
+        let i: u64 = 0
+        while i < there.len() {
+            if there[i].lands > step { i += 1; continue }
+            let f = there.swap_remove(i)?
+            assert inbox.read(f.bytes, 0) == .Some(f.bytes.len())
+            while inbox.pop() is .Some(m) {
+                assert std.bytes.load_u32_le(m.body, 0) == got[m.lane]
+                for k in 4..m.body.len() { assert m.body[k] == got[m.lane].to_u8() }
+                got[m.lane] += 1
+            }
+        }
+        b.clear()
+        if inbox.write_acks(mut b) > 0 { launch(mut back, mut t, step, lossy, b) }
+        assert b.len() <= rampage.MAX_ACKS && !inbox.owes_acks()
+        i = 0
+        while i < back.len() {
+            if back[i].lands > step { i += 1; continue }
+            let f = back.swap_remove(i)?
+            assert outbox.read_acks(now, f.bytes, 0) == .Some(f.bytes.len())
+        }
+    }
+    assert got == sent
+    assert outbox.waiting() == 0
+}
+
+test "a gap in one lane doesn't hold up another" {
+    let outbox = rampage.Outbox.new(7)
+    let inbox = rampage.Inbox.new(7)
+    let lost = std.bytes.Bytes.new()
+    assert outbox.send(0, numbered(0, 4)) == .Yes
+    assert outbox.write(0, 1200, mut lost) > 0
+    assert outbox.send(0, numbered(1, 4)) == .Yes
+    assert outbox.send(1, numbered(2, 4)) == .Yes
+    deliver(mut outbox, 0, mut inbox)
+    assert inbox.pop() == .Some(rampage.Message { lane: 1, body: numbered(2, 4) })
+    assert inbox.pop() is .None
+    assert inbox.read(lost, 0) == .Some(lost.len())
+    assert inbox.pop() == .Some(rampage.Message { lane: 0, body: numbered(0, 4) })
+    assert inbox.pop() == .Some(rampage.Message { lane: 0, body: numbered(1, 4) })
+}
+
+test "only what is missing is sent again, and ever more rarely" {
+    let outbox = rampage.Outbox.new(0)
+    let inbox = rampage.Inbox.new(0)
+    let b = std.bytes.Bytes.new()
+    assert outbox.send(0, numbered(0, 4)) == .Yes
+    assert outbox.write(0, 1200, mut b) == 12
+    // The first packet is lost; the second arrives and is acknowledged.
+    assert outbox.send(0, numbered(1, 500)) == .Yes
+    deliver(mut outbox, 0, mut inbox)
+    b.clear()
+    let _ = inbox.write_acks(mut b)
+    assert outbox.read_acks(80_000_000, b, 0) == .Some(9)
+    assert outbox.waiting() == 1 && outbox.round_trip_ns() == 80_000_000
+    let copies: u64 = 0
+    for ms in 81..20_000u64 {
+        b.clear()
+        let n = outbox.write(ms * 1_000_000, 1200, mut b)
+        assert n == 0 || n == 12
+        if n > 0 { copies += 1 }
+    }
+    assert copies >= 9 && copies <= 14
+}
+
+test "a busy lane leaves room for the others" {
+    let outbox = rampage.Outbox.new(0)
+    let inbox = rampage.Inbox.new(0)
+    for n in 0..30u32 { assert outbox.send(0, numbered(n, 300)) == .Yes }
+    assert outbox.send(3, numbered(99, 300)) == .Yes
+    deliver(mut outbox, 0, mut inbox)
+    let seen = false
+    while inbox.pop() is .Some(m) { if m.lane == 3 { seen = true } }
+    assert seen
+}
+
+test "the largest message fits a full section, and limits are reported" {
+    let outbox = rampage.Outbox.new(0)
+    let b = std.bytes.Bytes.new()
+    assert outbox.send(0, numbered(0, rampage.MAX_MESSAGE + 1)) == .TooLong
+    assert outbox.send(0, numbered(0, rampage.MAX_MESSAGE)) == .Yes
+    assert outbox.write(0, rampage.FULL_SECTION - 1, mut b) == 0 && b.len() == 0
+    assert outbox.write(0, rampage.FULL_SECTION, mut b) == rampage.FULL_SECTION
+    let accepted: u64 = 0
+    while outbox.send(1, numbered(0, rampage.MAX_MESSAGE)) == .Yes { accepted += 1 }
+    assert outbox.send(1, numbered(0, rampage.MAX_MESSAGE)) == .Full
+    assert accepted == 32
+    // A full lane doesn't close the others.
+    assert outbox.send(2, numbered(0, 4)) == .Yes
+}
+
+test "an inbox that nobody empties stops accepting and recovers" {
+    let outbox = rampage.Outbox.new(0)
+    let inbox = rampage.Inbox.new(0)
+    for n in 0..30u32 { assert outbox.send(2, numbered(n, 1000)) == .Yes }
+    let b = std.bytes.Bytes.new()
+    let got: u32 = 0
+    for step in 0..2000u64 {
+        deliver(mut outbox, step * STEP_NS, mut inbox)
+        if step >= 100 {
+            while inbox.pop() is .Some(m) {
+                assert std.bytes.load_u32_le(m.body, 0) == got
+                got += 1
+            }
+        }
+        b.clear()
+        if inbox.write_acks(mut b) > 0 { assert outbox.read_acks(step * STEP_NS, b, 0) is .Some(_) }
+        // 16 KiB of messages at most, whatever the peer sends.
+        if step == 99 { assert outbox.waiting() == 14 }
+    }
+    assert got == 30 && outbox.waiting() == 0
+}
+
+test "sections can follow each other in one datagram" {
+    let outbox = rampage.Outbox.new(5)
+    let inbox = rampage.Inbox.new(5)
+    assert outbox.send(1, numbered(3, 10)) == .Yes
+    deliver(mut outbox, 0, mut inbox)
+    let b = std.bytes.Bytes.new()
+    b.push_byte(42)
+    let acks = inbox.write_acks(mut b)
+    let other = rampage.Outbox.new(5)
+    assert other.send(0, numbered(4, 10)) == .Yes
+    let messages = other.write(0, 1000, mut b)
+    assert outbox.read_acks(1, b, 1) == .Some(1 + acks)
+    let peer = rampage.Inbox.new(5)
+    assert peer.read(b, 1 + acks) == .Some(1 + acks + messages)
+    assert b.len() == 1 + acks + messages
+}
+
+test "acknowledging what was never sent is refused" {
+    let outbox = rampage.Outbox.new(0)
+    for n in 0..3u32 { assert outbox.send(0, numbered(n, 4)) == .Yes }
+    let b = std.bytes.Bytes.new()
+    // Room for one message only, so the other two haven't left.
+    assert outbox.write(0, 12, mut b) == 12
+    for forged in [(2u32, 0u32), (0u32, 2u32), (1u32, 1u32)] {
+        b.clear()
+        b.push_byte(1)
+        b.push_u32_le(forged.0)
+        b.push_u32_le(forged.1)
+        assert outbox.read_acks(1, b, 0) is .None
+        assert outbox.waiting() == 3
+    }
+}
+
+test "packets of an earlier session change nothing" {
+    let old = rampage.Outbox.new(1000)
+    let inbox = rampage.Inbox.new(900_000)
+    assert old.send(0, numbered(1, 4)) == .Yes
+    deliver(mut old, 0, mut inbox)
+    assert inbox.pop() is .None
+}
+
+test "no bytes from the network can trap an outbox or an inbox" (seed: u64, mut t: std.Tape) {
+    let outbox = rampage.Outbox.new(0)
+    let inbox = rampage.Inbox.new(0)
+    let b = std.bytes.Bytes.new()
+    for n in 0..5u32 { assert outbox.send(t.pick(4), numbered(n, 20)) == .Yes }
+    let _ = outbox.write(0, 1200, mut b)
+    for _ in 0..20 {
+        // Half the time a real section with a few bytes changed, which gets further than noise.
+        if t.bool() {
+            b.clear()
+            for _ in 0..t.pick(60) { b.push_byte(t.draw<u8>()) }
+        } else {
+            for _ in 0..3 { if b.len() > 0 { b.set(t.pick(b.len()), t.pick(5).to_u8()) } }
+        }
+        let at = t.pick(4)
+        if inbox.read(b, at) is .Some(end) { assert end > at && end <= b.len() }
+        if outbox.read_acks(1, b, at) is .Some(end) { assert end > at && end <= b.len() }
+        while inbox.pop() is .Some(m) { assert m.body.len() <= rampage.MAX_MESSAGE }
+    }
+}
+
+test "every lane gets its turn when a packet holds one message" {
+    let outbox = rampage.Outbox.new(0)
+    let inbox = rampage.Inbox.new(0)
+    for lane in 0..rampage.LANES {
+        for n in 0..5u32 { assert outbox.send(lane, numbered(n, 900)) == .Yes }
+    }
+    for _ in 0..rampage.LANES { deliver(mut outbox, 0, mut inbox) }
+    let lanes: Set<u64> = Set.new()
+    while inbox.pop() is .Some(m) { assert lanes.insert(m.lane) }
+    assert lanes.len() == rampage.LANES
+}
+
+test "copies of a message that came early take no room" {
+    let outbox = rampage.Outbox.new(0)
+    let inbox = rampage.Inbox.new(0)
+    let first = std.bytes.Bytes.new()
+    let second = std.bytes.Bytes.new()
+    assert outbox.send(0, numbered(0, 900)) == .Yes
+    assert outbox.write(0, 1200, mut first) > 0
+    assert outbox.send(0, numbered(1, 900)) == .Yes
+    assert outbox.write(0, 1200, mut second) > 0
+    for _ in 0..100 { assert inbox.read(second, 0) is .Some(_) }
+    // Another early one still fits.
+    assert outbox.send(0, numbered(2, 900)) == .Yes
+    deliver(mut outbox, 0, mut inbox)
+    assert inbox.read(first, 0) is .Some(_)
+    let got: u32 = 0
+    while inbox.pop() is .Some(m) {
+        assert std.bytes.load_u32_le(m.body, 0) == got
+        got += 1
+    }
+    assert got == 3
+}
+
+test "a message that was sent twice doesn't time the round trip" {
+    let outbox = rampage.Outbox.new(0)
+    let inbox = rampage.Inbox.new(0)
+    assert outbox.send(0, numbered(0, 4)) == .Yes
+    deliver(mut outbox, 0, mut inbox)
+    deliver(mut outbox, 1_000_000_000, mut inbox)
+    let b = std.bytes.Bytes.new()
+    assert inbox.write_acks(mut b) > 0
+    assert outbox.read_acks(1_001_000_000, b, 0) is .Some(_)
+    assert outbox.waiting() == 0 && outbox.round_trip_ns() == 0
+}
+
+test "two ends talk both ways through loss, and then fall silent" (seed: u64, mut t: std.Tape) {
+    let first = t.draw<u32>()
+    let ends: Vec<rampage.Reliable> = [rampage.Reliable.new(first), rampage.Reliable.new(first)]
+    let got: Vec<u32> = [0, 0]
+    let b = std.bytes.Bytes.new()
+    for step in 0..300u64 {
+        for me in 0..2u64 {
+            if step < 50 { assert ends[me].queue(1, numbered(step.to_u32(), 4 + t.pick(997))) == .Yes }
+            b.clear()
+            // The caller's own header comes first.
+            b.push_byte(9)
+            let n = ends[me].write(step * STEP_NS, 1100, mut b)
+            assert n <= 1100 && b.len() == 1 + n
+            if step >= 250 { assert n == 0 }
+            if n == 0 || (step < 100 && t.pick(3) == 0) { continue }
+            assert ends[1 - me].read(step * STEP_NS, b, 1)
+            while ends[1 - me].next() is .Some(m) {
+                assert m.lane == 1 && std.bytes.load_u32_le(m.body, 0) == got[me]
+                got[me] += 1
+            }
+        }
+    }
+    assert got == [50, 50]
+    for e in ends { assert e.waiting() == 0 }
+}
+
+test "no bytes from the network can trap a two-way session" (seed: u64, mut t: std.Tape) {
+    let r = rampage.Reliable.new(0)
+    let b = std.bytes.Bytes.new()
+    assert r.queue(0, numbered(0, 20)) == .Yes
+    let _ = r.write(0, 1100, mut b)
+    for _ in 0..20 {
+        b.clear()
+        b.push_byte(t.pick(5).to_u8())
+        for _ in 0..t.pick(40) { b.push_byte(t.pick(4).to_u8()) }
+        let _ = r.read(1, b, t.pick(3))
+        while r.next() is .Some(m) { assert m.body.len() <= rampage.MAX_MESSAGE }
+    }
+    assert !r.read(1, b, b.len())
+}
