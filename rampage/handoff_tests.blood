@@ -45,7 +45,7 @@ priv enum Post {
 }
 
 /// A copy of the character's page in the books that can be compared.
-@derive(Copy, Eq, Hash)
+@derive(Eq, Hash)
 priv struct PageCopy {
     page: u8,
     version: u64,
@@ -56,7 +56,7 @@ priv struct PageCopy {
 }
 
 /// One server process and what it knows about the character.
-@derive(Copy, Eq, Hash)
+@derive(Eq, Hash)
 priv struct Desk {
     zone: u32,
     holder: u64,
@@ -163,7 +163,7 @@ priv fn carry(mut t: Town, who: u64, fault: Fault) {
 
 /// The server's side: what it does when a player or the database says something.
 priv fn act(mut t: Town, a: Act, m: Handoff) {
-    let d = t.desks[a.who]
+    let d = t.desks[a.who].clone()
     let z = cluster.Zone.with_holder(d.zone, d.holder)
     let me = cluster.Character { id: 1, data: [d.value] }
     let b = open_books(d)
@@ -224,7 +224,7 @@ priv fn act(mut t: Town, a: Act, m: Handoff) {
     }
     if d.seat is .Off | .Going | .Waiting { d.value = 0 }
     close_books(mut d, b)
-    t.desks[a.who] = d
+    t.desks[a.who] = move d
 }
 
 /// Shifts versions so the stored record is at `NOW`, and forgets what can no longer matter.

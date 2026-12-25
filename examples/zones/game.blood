@@ -73,9 +73,9 @@ impl rampage.Game for Land {
     fn message(mut _g: Self, mut _w: rampage.World, _from: u32, _lane: u64, _bytes: [u8]) {}
 
     fn tick(mut _g: Self, mut w: rampage.World) {
-        for i in 0..w.entities.len() {
-            w.entities[i].x += w.entities[i].input.dx.to_i32() * SPEED / 127
-            w.entities[i].y += w.entities[i].input.dy.to_i32() * SPEED / 127
+        for e in mut w.entities {
+            e.x += e.input.dx.to_i32() * SPEED / 127
+            e.y += e.input.dy.to_i32() * SPEED / 127
         }
     }
 }

@@ -1,0 +1,93 @@
+/// Both zone servers and one walker on a simulated network that loses a third of all packets.
+namespace zones.tests
+
+priv const TICK_NS: u64 = 50_000_000
+
+/// The database both servers share. It keeps the store's one rule: only the next version is written.
+priv struct Shelf { rows: Map<u64, store.Saved> }
+
+priv fn Shelf.serve(mut db: Shelf, mut s: rampage.Server<zones.Land>, fd: std.os.Fd) needs { std.sys.Net } {
+    for w in std.mem.take(mut s.books.work) {
+        match w {
+            .Load { character } => {
+                if db.rows.lookup(character) is .Some(r) { s.loaded(fd, character, r.version, .Some(r.data.clone())) }
+                else { s.loaded(fd, character, 0, .None) }
+            }
+            .Save { character, version, data } => {
+                let stored = match db.rows.get_view(character) { .Some(r) => r.version, .None => 0 }
+                if version == stored + 1 {
+                    db.rows.insert(character, store.Saved { version, data: data.clone() })
+                    s.saved(fd, character)
+                } else {
+                    s.lost(fd, character)
+                }
+            }
+        }
+    }
+}
+
+priv fn open_socket() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn turn(mut s: rampage.Server<zones.Land>, mut db: Shelf, fd: std.os.Fd, now: u64) needs { std.sys.Net, std.tasks.Tasks } {
+    s.game.now_ns = now
+    s.receive(fd, now, now / 1_000_000_000)
+    db.serve(mut s, fd)
+    s.tick(fd, now)
+    zones.hand_over(mut s)
+    db.serve(mut s, fd)
+}
+
+test "a walker crosses the border three times through heavy packet loss" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live, std.tasks.Tasks.Deterministic,
+    } {
+        std.sim.TapeCtrl.seed(seed)
+        let west_fd = open_socket()?
+        defer std.sys.Net.close_quiet(move west_fd)
+        let east_fd = open_socket()?
+        defer std.sys.Net.close_quiet(move east_fd)
+        let sock = open_socket()?
+        defer std.sys.Net.close_quiet(move sock)
+        let at_west = std.sys.SocketAddr.localhost(std.sys.Net.local_port(west_fd)?)
+        let at_east = std.sys.SocketAddr.localhost(std.sys.Net.local_port(east_fd)?)
+        let config = rampage.Config { world_size: zones.SIDE }
+        let west = rampage.Server.new(zones.Land.new(cluster.Zone.new(1)?)?, zones.TEST_KEY, 1, config)?
+        let east = rampage.Server.new(zones.Land.new(cluster.Zone.new(2)?)?, zones.TEST_KEY, 2, config)?
+        let db = Shelf { rows: Map.new() }
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 3, max_jitter_ns: 60_000_000 })
+
+        let zone: u32 = 1
+        let c = zones.visit(at_west, zone, 5)?
+        let crossings: u64 = 0
+        let beat = std.bytes.Bytes.new()
+        for tick in 1u64..6000 {
+            std.sim.ClockCtrl.advance(TICK_NS)
+            let now = std.sim.ClockCtrl.peek_ns()
+            west.game.directory.encode(cluster.ZoneInfo { zone: 2, addr: at_east, capacity: 9 }, tick, mut beat)
+            let _ = west.game.directory.hear(beat, now)
+            east.game.directory.encode(cluster.ZoneInfo { zone: 1, addr: at_west, capacity: 9 }, tick, mut beat)
+            let _ = east.game.directory.hear(beat, now)
+            c.update(sock, now, rampage.Input { dx: if zone == 1 { 127 } else { -127 } })
+            turn(mut west, mut db, west_fd, now)
+            turn(mut east, mut db, east_fd, now)
+            assert west.players() + east.players() <= 1
+            if c.phase != .Over { continue }
+            if c.moved_to is .Some(addr) {
+                zone = if addr == at_west { 1 } else { 2 }
+                crossings += 1
+            }
+            if crossings == 3 { break }
+            // Every packet that named the new zone was lost: ask again, and the old one will say.
+            c = zones.visit(if zone == 1 { at_west } else { at_east }, zone, 5)?
+        }
+        assert crossings == 3 && zone == 2
+        let .Some(row) = db.rows.lookup(5) else { assert false; return }
+        let .Some(r) = cluster.Record.decode(row.data) else { assert false; return }
+        assert r.zone == 2 && r.data == [3u8, 0]
+    }
+}

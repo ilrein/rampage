@@ -4,6 +4,7 @@ Package {
     name: "zones"
     version: "0.1.0"
     entry: "zones.server.main"
+    test_caps: [.Clock, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "rampage", caps: [.Clock, .Net, .Random, .Scheduler] }
         Dep { name: "cluster", caps: [.Random] }
