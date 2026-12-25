@@ -91,9 +91,11 @@ test "players join, walk, talk and come back through heavy packet loss" (seed: u
         let db = Shelf.new()
 
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 3, max_jitter_ns: 120_000_000 })
-        for n in 0..10u8 { assert clients[0].mail.queue(rampage.LANE_CHAT, [n]) is .Yes }
-        play(mut server, mut db, fd, mut clients, socks, rampage.Input { dx: 10 }, 120)
+        play(mut server, mut db, fd, mut clients, socks, rampage.Input { dx: 10 }, 100)
         for c in clients { assert c.phase == .Playing }
+        // Only those already in the world hear what is said in it, so speak once both are.
+        for n in 0..10u8 { assert clients[0].mail.queue(rampage.LANE_CHAT, [n]) is .Yes }
+        play(mut server, mut db, fd, mut clients, socks, rampage.Input { dx: 10 }, 40)
         assert server.players() == 2 && server.world.entities.len() == 2
 
         // Once the weather clears, everyone agrees on where everyone is, and has heard every word.
