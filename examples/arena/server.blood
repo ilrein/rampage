@@ -24,8 +24,7 @@ pub fn shared_key() -> [u8; 32] needs { std.sys.Env, std.sys.Stdio } fails { Bad
     key
 }
 
-@derive(Show)
-@derive(Copy)
+@derive(Copy, Show)
 pub struct BadKey {}
 
 priv fn serve()

@@ -14,7 +14,7 @@ priv const PASS_LASTS_S: u64 = 30
 /// What one player may send in one tick: packets, and messages to the game. More packets are dropped, and
 /// more messages wait for the next tick.
 priv const MAX_PACKETS: u32 = 40
-priv const MAX_ORDERS: u64 = 16
+priv const MAX_ORDERS: u32 = 16
 
 /// The rules of one game. Rampage calls these on one thread, in a fixed order. They can't reach the
 /// network or a database, so they can never make the world wait.
@@ -30,6 +30,10 @@ pub trait Game {
     fn tick(mut g: Self, mut w: World);
     /// What to remember about `e`, a player's entity, until `join`.
     fn save(g: Self, e: Entity) -> Vec<u8>;
+    /// What characters `a` and `b` last traded is stored for good. Tell the players now, not before.
+    fn traded(mut g: Self, mut w: World, a: u64, b: u64) {}
+    /// `character` has left this world, and their entity is gone. Call off what they had open, such as a trade.
+    fn left(mut g: Self, mut w: World, character: u64) {}
 }
 
 /// Another server: where it listens, and its number, which its tickets carry. It must share our key.
@@ -78,6 +82,8 @@ priv struct Session {
     heard: u32,
     /// Packets since the last tick.
     packets: u32 = 0,
+    /// Messages to the game since the last tick.
+    orders: u32 = 0,
     /// The newest snapshot the client says it has.
     ack: u32 = 0,
     /// The view sent at tick `t` sits at `t % SERVER_HISTORY` until it is overwritten.
@@ -303,11 +309,25 @@ priv fn Server.sealed<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.So
             s.world.entities[at].sees = s.sessions[i].ack
             if newer(input.seq, s.world.entities[at].input.seq) { s.world.entities[at].input = input }
         }
-        .Some(.Mail) => return s.sessions[i].mail.read(now_ns, s.plain, 1)
+        .Some(.Mail) => {
+            let fine = s.sessions[i].mail.read(now_ns, s.plain, 1)
+            s.hear(i)
+            return fine
+        }
         .Some(.Leave) => s.end(fd, i, .Left)
         .None => return false
     }
     true
+}
+
+/// Hands the game what player `i` said, as far as they may still say something in this tick.
+priv fn Server.hear<G: Game>(mut s: Server<G>, i: u64) {
+    while s.sessions[i].orders < MAX_ORDERS {
+        let .Some(m) = s.sessions[i].mail.next() else { return }
+        s.sessions[i].orders += 1
+        s.game.message(mut s.world, s.sessions[i].entity, m.lane, m.body)
+        s.note_trades()
+    }
 }
 
 /// Ends session `i`: the character leaves the world and is stored.
@@ -322,9 +342,10 @@ priv fn Server.end<G: Game>(mut s: Server<G>, fd: std.os.Fd, i: u64, why: Goodby
 }
 
 /// Takes session `i` and its entity out of the world.
-priv fn Server.take_session<G>(mut s: Server<G>, i: u64) -> Option<Session> {
+priv fn Server.take_session<G: Game>(mut s: Server<G>, i: u64) -> Option<Session> {
     let gone = try { s.sessions.swap_remove(i)? } catch { NotFound => return .None }
     s.world.despawn(gone.entity)
+    s.game.left(mut s.world, gone.character)
     let _ = s.by_id.remove(gone.id)
     let _ = s.by_entity.remove(gone.entity)
     if i < s.sessions.len() {
@@ -337,7 +358,7 @@ priv fn Server.take_session<G>(mut s: Server<G>, i: u64) -> Option<Session> {
 /// Hands the player who controls `entity` to the server at `to`. They leave this world now. Once `data`
 /// is stored as their character, they are told where to go, so they never arrive before their belongings.
 /// Answers `false` if no player controls `entity`.
-pub fn Server.redirect<G>(mut s: Server<G>, entity: u32, to: Place, move data: Vec<u8>) -> bool {
+pub fn Server.redirect<G: Game>(mut s: Server<G>, entity: u32, to: Place, move data: Vec<u8>) -> bool {
     let .Some(i) = s.by_entity.lookup(entity) else { return false }
     let .Some(session) = s.take_session(i) else { return false }
     s.books.leave(session.character, move data)
@@ -379,7 +400,7 @@ pub fn Server.loaded<G: Game>(mut s: Server<G>, fd: std.os.Fd, character: u64, v
     s.books.loaded(character, version)
     let .Some(w) = s.waiting_for(character) else {
         // They gave up. Nothing changed, so there's nothing to store.
-        s.books.lost(character)
+        s.books.put_back(character)
         return
     }
     match s.game.admit(character, data) {
@@ -389,23 +410,27 @@ pub fn Server.loaded<G: Game>(mut s: Server<G>, fd: std.os.Fd, character: u64, v
             s.waiting[w].claim = .Some(move bytes)
         }
         .Elsewhere { place } => {
-            s.books.lost(character)
+            s.books.put_back(character)
             let .Some(who) = s.take_waiting(w) else { return }
             s.departing.push(Departing { session: move who.session, to: place })
         }
         .Closed => {
-            s.books.lost(character)
+            s.books.put_back(character)
             if s.take_waiting(w) is .Some(who) { s.refuse(fd, move who.session, .TryAgainLater) }
         }
     }
 }
 
-/// The database stored `character`. If that was a claim, they enter the world.
-pub fn Server.saved<G: Game>(mut s: Server<G>, fd: std.os.Fd, character: u64) needs { std.sys.Net } {
-    s.books.saved(character)
-    let .Some(w) = s.waiting_for(character) else { return }
-    let claim = std.mem.replace(mut s.waiting[w].claim, .None)
-    if claim is .Some(_) { s.enter(fd, w, claim) }
+/// The database stored the save with this ticket. Whoever's claim that was enters the world.
+pub fn Server.saved<G: Game>(mut s: Server<G>, fd: std.os.Fd, ticket: u64) needs { std.sys.Net } {
+    let stored = s.books.saved(ticket)
+    for pair in stored.trades { s.game.traded(mut s.world, pair.0, pair.1) }
+    s.note_trades()
+    for character in stored.characters {
+        let .Some(w) = s.waiting_for(character) else { continue }
+        let claim = std.mem.replace(mut s.waiting[w].claim, .None)
+        if claim is .Some(_) { s.enter(fd, w, claim) }
+    }
 }
 
 /// Puts the player who waits at `w` in the world.
@@ -431,16 +456,28 @@ pub fn Server.load_failed<G>(mut s: Server<G>, fd: std.os.Fd, character: u64) ne
     if s.take_waiting(w) is .Some(who) { s.refuse(fd, move who.session, .TryAgainLater) }
 }
 
-/// The database holds a newer version of `character`: another server owns them now.
-pub fn Server.lost<G: Game>(mut s: Server<G>, fd: std.os.Fd, character: u64) needs { std.sys.Net } {
-    s.books.lost(character)
-    s.departing.retain { d => d.session.character != character }
-    if s.waiting_for(character) is .Some(w) {
-        // Our claim came too late. Look again at who has them.
-        s.waiting[w].claim = .None
-        let _ = s.books.want(character)
+/// The database refused the save with this ticket: another server owns one of its characters now.
+pub fn Server.stale<G: Game>(mut s: Server<G>, fd: std.os.Fd, ticket: u64) needs { std.sys.Net } {
+    for character in s.books.stale(ticket) {
+        s.departing.retain { d => d.session.character != character }
+        if s.waiting_for(character) is .Some(w) {
+            // Our claim came too late. Look again at who has them.
+            s.waiting[w].claim = .None
+            let _ = s.books.want(character)
+        }
+        if s.playing(character) is .Some(i) { s.end(fd, i, .TryAgainLater) }
     }
-    if s.playing(character) is .Some(i) { s.end(fd, i, .LoggedInElsewhere) }
+}
+
+/// Ties together who traded since the last call. It must run before any of them is saved.
+priv fn Server.note_trades<G: Game>(mut s: Server<G>) {
+    for pair in std.mem.take(mut s.world.trades) {
+        let .Some(a) = s.world.find(pair.0) else { continue }
+        let .Some(b) = s.world.find(pair.1) else { continue }
+        let x = s.world.entities[a]
+        let y = s.world.entities[b]
+        let _ = s.books.trade(x.character, s.game.save(x), y.character, s.game.save(y))
+    }
 }
 
 /// Runs one tick: drop silent players, apply the game's rules, send everyone what they can see and
@@ -454,14 +491,13 @@ pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs 
     while i < s.sessions.len() {
         if s.world.tick.wrapping_sub(s.sessions[i].heard) > patience { s.end(fd, i, .Left) } else { i += 1 }
     }
-    for p in mut s.sessions {
-        p.packets = 0
-        for _ in 0..MAX_ORDERS {
-            let .Some(m) = p.mail.next() else { break }
-            s.game.message(mut s.world, p.entity, m.lane, m.body)
-        }
+    for i in 0..s.sessions.len() {
+        s.sessions[i].packets = 0
+        s.sessions[i].orders = 0
+        s.hear(i)
     }
     s.game.tick(mut s.world)
+    s.note_trades()
     s.world.reindex()
     for m in std.mem.take(mut s.world.mail) {
         let .Some(p) = s.by_entity.lookup(m.to) else { continue }

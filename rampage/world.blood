@@ -27,7 +27,6 @@ priv const TRAIL: u64 = 16
 priv struct Spot { x: i32 = 0, y: i32 = 0 }
 
 /// Where an entity stood; tick `t` sits at `t % TRAIL`.
-@derive(Copy)
 priv struct Trail { spots: [Spot; 16], born: u32 }
 
 /// Something a game wants a player to hear. It arrives, in order within its lane, or the player is gone.
@@ -50,6 +49,8 @@ pub struct World {
     tick: u32,
     /// What the game has said since the last tick; the server delivers it.
     mail: Vec<Mail>,
+    /// Pairs of players' entity ids between whom something passed since the server last looked.
+    trades: Vec<(u32, u32)>,
     /// One for each of `entities`, in the same order.
     priv trails: Vec<Trail>,
     priv slots: Map<u32, u64>,
@@ -68,7 +69,7 @@ pub fn World.new(size: i32, want_cell: i32) -> World requires size > 0 && want_c
     let cell = std.num.max(want_cell, size / 256 + 1)
     let side = (size / cell).to_u64() + 1
     World {
-        entities: [], size, tick: 0, mail: [], trails: [], slots: Map.new(), next_id: 1, cell, side,
+        entities: [], size, tick: 0, mail: [], trails: [], trades: [], slots: Map.new(), next_id: 1, cell, side,
         starts: Vec.filled<u64>(side * side + 1, 0), items: [], homes: [],
     }
 }
@@ -89,11 +90,11 @@ pub fn World.despawn(mut w: World, id: u32) {
     if at != last {
         let moved = w.entities[last]
         w.entities[at] = moved
-        w.trails[at] = w.trails[last]
         w.slots.insert(moved.id, at)
     }
     w.entities.truncate(last)
-    w.trails.truncate(last)
+    // The last one takes the empty place, as in `entities`.
+    let _ = try { .Some(w.trails.swap_remove(at)?) } catch { NotFound => Option<Trail>.None }
 }
 
 /// Sends `bytes` to the player who controls entity `to`. Nobody hears it if that isn't a player.
@@ -185,3 +186,6 @@ pub fn World.near(w: World, x: i32, y: i32, radius: i32, mut out: Vec<Near>) {
         }
     }
 }
+
+/// Say this at once whenever something passes between two players, so that both are stored together.
+pub fn World.traded(mut w: World, a: u32, b: u32) { w.trades.push((a, b)) }

@@ -105,17 +105,16 @@ pub fn Server.exchange<G: Game>(mut s: Server<G>, fd: std.os.Fd, saver: store.Sa
             }
             .Loaded { character, saved: .None } => s.loaded(fd, character, 0, .None)
             .LoadFailed { character, .. } => s.load_failed(fd, character)
-            // Each save goes alone, so its ticket can simply be the character.
             .Saved { ticket } => s.saved(fd, ticket)
-            .Stale { character, .. } => s.lost(fd, character)
+            .Stale { ticket, .. } => s.stale(fd, ticket)
             .SaveFailed { ticket, .. } => s.books.save_failed(ticket, std.sys.Clock.now())
         }
     }
     for w in std.mem.take(mut s.books.work) {
         match w {
             .Load { character } => saver.load(character)
-            .Save { character, version, data } => {
-                saver.save(character, [store.Save { character, version, data: data.clone() }])
+            .Save { ticket, records } => {
+                saver.save(ticket, records.map { r => store.Save { character: r.character, version: r.version, data: r.data.clone() } })
             }
         }
     }

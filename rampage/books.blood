@@ -1,15 +1,29 @@
 /// The books: which characters this zone owns, and what still has to be stored about them.
 ///
-/// The rules that keep a character from being lost or copied live here, away from any database or
-/// socket. A character has at most one save under way. Nobody gets a character back before its last
-/// save is stored, so a quick logout and login can't bring back older belongings.
+/// The rules that keep a character, or a thing they own, from being lost or copied live here, away
+/// from any database or socket. A character has at most one save under way. Nobody gets a character
+/// back before its last save is stored, so a quick logout and login can't bring back older belongings.
+///
+/// Whatever passes from one character to another goes through `trade`. It ties the two together:
+/// until that is stored, neither is saved without the other, so no crash can keep the thing in both
+/// records or in none. Someone who trades on at once joins the same knot. Nobody has to wait.
 namespace rampage
 
-/// What the books want from the database. Hand each one to it and report back what happened.
+/// What to store for one character. `version` must be exactly one more than the stored one.
+@derive(Eq, Show)
+pub struct Record {
+    character: u64,
+    version: u64,
+    data: Vec<u8>,
+}
+
+/// What the books want from the database. Hand each one to it, in order, and report what happened.
 pub enum Work {
+    /// Answer with `loaded` or `load_failed`.
     Load { character: u64 },
-    /// `version` must be exactly one more than the stored one, or the save must be refused.
-    Save { character: u64, version: u64, data: Vec<u8> },
+    /// All of `records` in one transaction, or none if any version is wrong. Answer with `saved`,
+    /// `save_failed` or `stale`, and the same `ticket`.
+    Save { ticket: u64, records: Vec<Record> },
 }
 
 @derive(Copy, Eq, Show)
@@ -19,13 +33,29 @@ priv struct Book {
     page: Page,
     /// The version the database holds.
     version: u64 = 0,
-    /// The save under way.
-    saving: Option<Vec<u8>> = .None,
-    /// The save after that. Only the newest matters.
+    /// The ticket of the save under way, or 0.
+    saving: u64 = 0,
+    /// What to save after that. Only the newest matters.
     next: Option<Vec<u8>> = .None,
+    /// Who shares a trade with this character that is in `next` and in no save yet. They have this
+    /// character in their `ties` too, and a `next` of their own.
+    ties: Vec<u64> = [],
     /// Someone wants to log in as soon as this character is stored.
     wanted: bool = false,
-    /// When a refused save is tried again; 0 when nothing waits.
+}
+
+/// What one stored save means.
+@derive(Eq, Show)
+pub struct Stored {
+    characters: Vec<u64> = [],
+    /// The pairs whose trades are now stored for good. Tell them.
+    trades: Vec<(u64, u64)> = [],
+}
+
+priv struct Batch {
+    records: Vec<Record>,
+    trades: Vec<(u64, u64)>,
+    /// When a save that failed is tried again; 0 when nothing waits.
     retry_ns: u64 = 0,
 }
 
@@ -33,17 +63,28 @@ pub struct Books {
     /// Take these out and carry them out in order.
     work: Vec<Work>,
     priv pages: Map<u64, Book>,
+    /// The saves under way, by ticket.
+    priv batches: Map<u64, Batch>,
+    priv last_ticket: u64,
 }
 
 priv const RETRY_SAVE_NS: u64 = 1_000_000_000
 
-pub fn Books.new() -> Books { Books { work: [], pages: Map.new() } }
+pub fn Books.new() -> Books { Books { work: [], pages: Map.new(), batches: Map.new(), last_ticket: 0 } }
 
 /// Whether everything is stored and nobody is online.
-pub fn Books.is_settled(b: Books) -> bool { b.pages.len() == 0 && b.work.len() == 0 }
+pub fn Books.is_settled(b: Books) -> bool {
+    b.pages.len() == 0 && b.work.len() == 0 && b.batches.len() == 0
+}
 
-pub fn Books.is_online(b: Books, character: u64) -> bool {
-    if b.pages.get_view(character) is .Some(p) { p.page == .Online } else { false }
+pub fn Books.is_online(b: Books, character: u64) -> bool { b.page_of(character) == .Some(.Online) }
+
+priv fn Books.page_of(b: Books, character: u64) -> Option<Page> {
+    if b.pages.get_view(character) is .Some(p) { .Some(p.page) } else { .None }
+}
+
+priv fn Books.edit(mut b: Books, character: u64, f: |mut Book| -> ()) {
+    if b.pages.index_of_opt(character) is .Some(i) { b.pages.with_value_mut(i, f) }
 }
 
 /// Whether `character` is online or still has something to store.
@@ -51,8 +92,7 @@ pub fn Books.is_known(b: Books, character: u64) -> bool { b.pages.contains(chara
 
 /// Asks for `character`. Answers `false` while they are online here: `leave` them first.
 pub fn Books.want(mut b: Books, character: u64) -> bool {
-    let page: Option<Page> = if b.pages.get_view(character) is .Some(p) { .Some(p.page) } else { .None }
-    match page {
+    match b.page_of(character) {
         .None => {
             b.pages.insert(character, Book { page: .Loading })
             b.work.push(.Load { character })
@@ -67,12 +107,6 @@ pub fn Books.want(mut b: Books, character: u64) -> bool {
     }
 }
 
-priv fn Books.edit(mut b: Books, character: u64, f: |mut Book| -> ()) {
-    let .Some(p) = b.pages.remove(character) else { return }
-    f(mut p)
-    b.pages.insert(character, move p)
-}
-
 /// The database answered a `Load`: `version` is 0 for a character it has never stored.
 pub fn Books.loaded(mut b: Books, character: u64, version: u64) {
     b.edit(character) { mut p =>
@@ -84,71 +118,160 @@ pub fn Books.loaded(mut b: Books, character: u64, version: u64) {
 }
 
 /// The database couldn't answer a `Load`. The character is free to try again.
-pub fn Books.load_failed(mut b: Books, character: u64) { let _ = b.pages.remove(character) }
+pub fn Books.load_failed(mut b: Books, character: u64) {
+    if b.page_of(character) == .Some(.Loading) { let _ = b.pages.remove(character) }
+}
 
 /// Stores `data` soon. The player stays online.
 pub fn Books.save(mut b: Books, character: u64, move data: Vec<u8>) {
-    let .Some(p) = b.pages.remove(character) else { return }
-    if p.page != .Loading {
-        p.next = .Some(move data)
-        start_save(character, mut p, mut b.work)
-    }
-    b.pages.insert(character, move p)
+    if !b.is_online(character) { return }
+    b.set_next(character, move data)
+    b.start(character)
 }
 
 /// Stores `data` and gives the character up once that is done.
 pub fn Books.leave(mut b: Books, character: u64, move data: Vec<u8>) {
-    b.edit(character) { mut p => if p.page == .Online { p.page = .Leaving } }
-    b.save(character, move data)
+    if !b.is_online(character) { return }
+    b.set_next(character, move data)
+    b.edit(character) { mut p => p.page = .Leaving }
+    b.start(character)
 }
 
-priv fn start_save(character: u64, mut p: Book, mut work: Vec<Work>) {
-    if p.saving is .Some(_) { return }
-    let .Some(data) = std.mem.replace(mut p.next, .None) else { return }
-    work.push(.Save { character, version: p.version + 1, data: data.clone() })
-    p.saving = .Some(move data)
+/// Gives up a character that was loaded but never played, so there is nothing to store.
+pub fn Books.put_back(mut b: Books, character: u64) {
+    let .Some(p) = b.pages.get_view(character) else { return }
+    if p.page == .Online && p.saving == 0 && p.next is .None { let _ = b.pages.remove(character) }
 }
 
-/// The database stored the save under way.
-pub fn Books.saved(mut b: Books, character: u64) {
-    let .Some(p) = b.pages.remove(character) else { return }
-    if p.saving is .None {
-        b.pages.insert(character, move p)
-        return
+/// Something passed between `a` and `b`: a trade, a gift, a thing one dropped and the other picked up.
+/// `data_a` and `data_b` are what they have now that it did. Call this in the same breath, before
+/// either is saved or leaves. `saved` tells when it is stored for good.
+///
+/// Answers `false`, having done nothing, unless both are online here and not the same.
+pub fn Books.trade(mut s: Books, a: u64, move data_a: Vec<u8>, b: u64, move data_b: Vec<u8>) -> bool {
+    if a == b || !s.is_online(a) || !s.is_online(b) { return false }
+    s.set_next(a, move data_a)
+    s.set_next(b, move data_b)
+    s.edit(a) { mut p => if !p.ties.contains(b) { p.ties.push(b) } }
+    s.edit(b) { mut p => if !p.ties.contains(a) { p.ties.push(a) } }
+    s.start(a)
+    true
+}
+
+priv fn Books.set_next(mut b: Books, character: u64, move data: Vec<u8>) {
+    let .Some(i) = b.pages.index_of_opt(character) else { return }
+    let slot: Option<Vec<u8>> = .Some(move data)
+    b.pages.with_value_mut(i) { mut p => p.next = std.mem.replace(mut slot, .None) }
+}
+
+/// `character` and everyone tied to them, directly or through others.
+priv fn Books.knot(b: Books, character: u64) -> Vec<u64> {
+    let found: Vec<u64> = [character]
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(character)
+    let i: u64 = 0
+    while i < found.len() {
+        if b.pages.get_view(found[i]) is .Some(p) {
+            for other in p.ties { if seen.insert(other) { found.push(other) } }
+        }
+        i += 1
     }
-    p.version += 1
-    p.saving = .None
-    p.retry_ns = 0
-    start_save(character, mut p, mut b.work)
-    if p.page == .Leaving && p.saving is .None {
-        // Stored for good. Whoever was waiting reads it back from the database like anyone else.
-        if p.wanted { let _ = b.want(character) }
-        return
+    found
+}
+
+/// Saves what `character` has waiting, together with everyone they are tied to, unless one of them
+/// has a save under way. When that one is stored, `saved` comes back here.
+priv fn Books.start(mut b: Books, character: u64) {
+    let .Some(p) = b.pages.get_view(character) else { return }
+    if p.saving != 0 || p.next is .None { return }
+    let group = b.knot(character)
+    for c in group {
+        if b.pages.get_view(c) is .Some(q) { if q.saving != 0 { return } }
     }
-    b.pages.insert(character, move p)
+    b.last_ticket += 1
+    let ticket = b.last_ticket
+    let records: Vec<Record> = []
+    let trades: Vec<(u64, u64)> = []
+    for c in group {
+        b.edit(c) { mut q =>
+            for other in q.ties { if c < other { trades.push((c, other)) } }
+            q.ties.clear()
+            q.saving = ticket
+            if std.mem.replace(mut q.next, .None) is .Some(data) {
+                records.push(Record { character: c, version: q.version + 1, data: data.clone() })
+            }
+        }
+    }
+    b.work.push(.Save { ticket, records: records.clone() })
+    b.batches.insert(ticket, Batch { records: move records, trades: move trades })
 }
 
-/// The database was out of reach. The same save is tried again in a second, by `tick`.
-pub fn Books.save_failed(mut b: Books, character: u64, now_ns: u64) {
-    b.edit(character) { mut p => if p.saving is .Some(_) { p.retry_ns = now_ns + RETRY_SAVE_NS } }
+/// The database stored the save with this ticket.
+pub fn Books.saved(mut b: Books, ticket: u64) -> Stored {
+    let .Some(done) = b.batches.remove(ticket) else { return Stored {} }
+    for r in done.records {
+        b.edit(r.character) { mut p =>
+            p.version = r.version
+            p.saving = 0
+        }
+    }
+    for r in done.records {
+        b.start(r.character)
+        b.close(r.character)
+    }
+    Stored { characters: done.records.map { r => r.character }, trades: done.trades.clone() }
 }
 
-/// The database holds a newer version, so another zone owns this character now. Forget them here,
-/// and drop the player: whatever they did since isn't theirs to keep.
-pub fn Books.lost(mut b: Books, character: u64) { let _ = b.pages.remove(character) }
+/// Lets go of a character who is leaving and has nothing left to store.
+priv fn Books.close(mut b: Books, character: u64) {
+    let .Some(p) = b.pages.get_view(character) else { return }
+    if p.page != .Leaving || p.saving != 0 || p.next is .Some(_) { return }
+    let wanted = p.wanted
+    let _ = b.pages.remove(character)
+    // Whoever was waiting reads it back from the database like anyone else.
+    if wanted { let _ = b.want(character) }
+}
+
+/// The database was out of reach. The very same save is tried again in a second, by `tick`, because
+/// it may have been stored after all.
+pub fn Books.save_failed(mut b: Books, ticket: u64, now_ns: u64) {
+    let .Some(i) = b.batches.index_of_opt(ticket) else { return }
+    b.batches.with_value_mut(i) { mut s => s.retry_ns = now_ns + RETRY_SAVE_NS }
+}
+
+/// The database refused the save: another zone owns one of its characters now. Answers everyone whose
+/// progress here no longer counts, which includes all who had a part in a trade that wasn't stored.
+/// Take them out of the world without saving them. Those this zone still owns can log straight in
+/// again, and have what the database has.
+pub fn Books.stale(mut b: Books, ticket: u64) -> Vec<u64> {
+    let .Some(refused) = b.batches.remove(ticket) else { return [] }
+    let gone: Vec<u64> = []
+    for r in refused.records {
+        for c in b.knot(r.character) { if !gone.contains(c) { gone.push(c) } }
+    }
+    for c in gone {
+        b.edit(c) { mut p =>
+            if p.saving == ticket { p.saving = 0 }
+            p.next = .None
+            p.ties.clear()
+            // Another save of theirs may be under way still, from before all this. `saved` ends it.
+            p.page = .Leaving
+        }
+        b.close(c)
+    }
+    gone
+}
 
 /// Starts the retries that are due.
 pub fn Books.tick(mut b: Books, now_ns: u64) {
+    if b.batches.len() == 0 { return }
     let due: Vec<u64> = []
-    b.pages.for_each { character, p =>
-        if p.retry_ns != 0 && p.retry_ns <= now_ns { due.push(character) }
+    b.batches.for_each { ticket, s =>
+        if s.retry_ns != 0 && s.retry_ns <= now_ns { due.push(ticket) }
     }
-    for character in due {
-        let .Some(p) = b.pages.remove(character) else { continue }
-        p.retry_ns = 0
-        if p.saving is .Some(data) {
-            b.work.push(.Save { character, version: p.version + 1, data: data.clone() })
-        }
-        b.pages.insert(character, move p)
+    for ticket in due {
+        let .Some(i) = b.batches.index_of_opt(ticket) else { continue }
+        b.batches.with_value_mut(i) { mut s => s.retry_ns = 0 }
+        if b.batches.get_view(ticket) is .Some(s) { b.work.push(.Save { ticket, records: s.records.clone() }) }
     }
 }
