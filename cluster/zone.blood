@@ -39,6 +39,9 @@ pub fn Zone.new(id: u32) -> Zone needs { std.sys.Random } fails { std.os.Errno }
     Zone { id, holder: std.num.max(key.hash24([]), 1) }
 }
 
+/// For tests that need to know the number. Two servers must never share one.
+pub fn Zone.with_holder(id: u32, holder: u64) -> Zone requires holder != 0 { Zone { id, holder } }
+
 /// Decides about a player who connected here, by the stored bytes of their character.
 pub fn Zone.admit(z: Zone, character: u64, stored: Option<Vec<u8>>) -> Arrival {
     let .Some(data) = stored else { return .New }

@@ -6,4 +6,5 @@ Package {
     caps: [.Clock, .Net, .Random, .Scheduler]
     deps: [Dep { name: "store", caps: [.Clock] }]
     test_caps: [.Clock, .Net, .Random, .Scheduler]
+    test_deps: [Dep { name: "cluster", caps: [.Random] }, Dep { name: "verify", source: .Blood }]
 }

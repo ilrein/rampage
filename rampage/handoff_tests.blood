@@ -1,0 +1,390 @@
+/// The check behind "never in two zones, never in none": every order in which two zones and a
+/// failing database can act on one character, walked exhaustively. It runs the real `Books` and the
+/// real `cluster.Zone`. The few lines of server between them are `Desk` below, and the real server
+/// must do the same.
+namespace rampage
+
+/// One stored record, or one on its way to be stored.
+@derive(Copy, Eq, Hash, Show)
+priv struct Row { version: u64, zone: u32, holder: u64, value: u8 }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Fault {
+    Fine,
+    /// The request never reached the database.
+    Lost,
+    /// The database did it, but the answer never came back.
+    Unanswered,
+    /// The request is still on its way and may be carried out at any later time.
+    Late,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Seat {
+    Off,
+    /// Logged in, and waiting for the record.
+    Waiting,
+    /// The record is ours to claim; waiting for that to be stored before entering the world.
+    Claiming,
+    Playing,
+    /// Frozen until the last save is stored.
+    Going,
+}
+
+/// What travels between the books and the database.
+@derive(Copy, Eq, Hash, Show)
+priv enum Post {
+    Nothing,
+    Load,
+    Save { row: Row },
+    Loaded { row: Row },
+    LoadFailed,
+    Saved { row: Row },
+    SaveFailed,
+    Refused,
+}
+
+/// A copy of the character's page in the books that can be compared.
+@derive(Copy, Eq, Hash)
+priv struct PageCopy {
+    page: u8,
+    version: u64,
+    saving: Option<Row>,
+    next: Option<Row>,
+    wanted: bool,
+    retry: bool,
+}
+
+/// One server process and what it knows about the character.
+@derive(Copy, Eq, Hash)
+priv struct Desk {
+    zone: u32,
+    holder: u64,
+    seat: Seat = .Off,
+    /// The game state in memory: a count of the things the player achieved.
+    value: u8 = 0,
+    page: Option<PageCopy> = .None,
+    post: Post = .Nothing,
+    crashed: bool = false,
+}
+
+@derive(Eq, Hash)
+priv struct Town {
+    row: Row,
+    late: Vec<Row>,
+    desks: Vec<Desk>,
+    /// The highest count a player was told is saved.
+    promised: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Deed { Login, Play, Save, Go { zone: u32 }, HangUp, Carry { fault: Fault }, Answer, Tick, Crash, Land { late: u64 } }
+
+@derive(Copy, Eq, Show)
+priv struct Act { who: u64, deed: Deed }
+
+@derive(Copy)
+priv struct Handoff {
+    /// Instead of zones 1 and 2, two processes that both believe they are zone 1, as when a stalled
+    /// one is replaced and wakes up.
+    twins: bool = false,
+    /// A deliberate bug: enter the world as soon as the record is read, without storing a claim.
+    unclaimed: bool = false,
+    /// A deliberate bug: two processes that write the same claim.
+    same_holder: bool = false,
+}
+
+/// Versions only matter compared with the stored one, so every state is shifted to have the stored
+/// record at this one. That makes the number of states finite.
+priv const NOW: u64 = 8
+priv const TOP: u8 = 1
+
+priv fn bytes_of(r: Row) -> Vec<u8> {
+    cluster.Record { zone: r.zone, holder: r.holder, x: 0, y: 0, data: [r.value] }.encode()
+}
+
+priv fn row_of(version: u64, data: [u8]) -> Row {
+    let .Some(r) = cluster.Record.decode(data) else { return Row { version, zone: 0, holder: 0, value: 0 } }
+    Row { version, zone: r.zone, holder: r.holder, value: r.data[0] }
+}
+
+priv fn open_books(d: Desk) -> Books {
+    let b = Books.new()
+    if d.page is .Some(p) {
+        b.pages.insert(1, Book {
+            page: if p.page == 0 { .Loading } else if p.page == 1 { .Online } else { .Leaving },
+            version: p.version,
+            saving: p.saving.map { move r => bytes_of(r) },
+            next: p.next.map { move r => bytes_of(r) },
+            wanted: p.wanted,
+            retry_ns: if p.retry { 1 } else { 0 },
+        })
+    }
+    b
+}
+
+/// Writes the books back into the desk. A character has at most one request under way.
+priv fn close_books(mut d: Desk, b: Books) {
+    d.page = .None
+    if b.pages.get_view(1) is .Some(p) {
+        d.page = .Some(PageCopy {
+            page: match p.page { .Loading => 0, .Online => 1, .Leaving => 2 },
+            version: p.version,
+            saving: if p.saving is .Some(data) { .Some(row_of(0, data)) } else { .None },
+            next: if p.next is .Some(data) { .Some(row_of(0, data)) } else { .None },
+            wanted: p.wanted,
+            retry: p.retry_ns != 0,
+        })
+    }
+    assert b.work.len() <= 1 && (b.work.is_empty() || d.post == Post.Nothing)
+    for w in b.work {
+        match w {
+            .Load { .. } => d.post = .Load
+            .Save { version, data, .. } => d.post = .Save { row: row_of(version, data) }
+        }
+    }
+}
+
+/// What the database does with a request, and what comes back.
+priv fn carry(mut t: Town, who: u64, fault: Fault) {
+    let post = t.desks[who].post
+    t.desks[who].post = match post {
+        .Load => if fault == Fault.Fine { .Loaded { row: t.row } } else { .LoadFailed }
+        .Save { row } => {
+            if fault == Fault.Late { t.late.push(row) }
+            // Like the store, take an exact repeat of the newest save for that same save.
+            let fine = row == t.row || row.version == t.row.version + 1
+            if fine && (fault is .Fine | .Unanswered) { t.row = row }
+            if fault != Fault.Fine { .SaveFailed } else if fine { .Saved { row } } else { .Refused }
+        }
+        _ => post
+    }
+}
+
+/// The server's side: what it does when a player or the database says something.
+priv fn act(mut t: Town, a: Act, m: Handoff) {
+    let d = t.desks[a.who]
+    let z = cluster.Zone.with_holder(d.zone, d.holder)
+    let me = cluster.Character { id: 1, data: [d.value] }
+    let b = open_books(d)
+    match a.deed {
+        .Login => {
+            assert b.want(1)
+            d.seat = .Waiting
+        }
+        .Play => d.value += 1
+        .Save => b.save(1, z.keep(me))
+        .Go { zone } => {
+            b.leave(1, z.depart(me, zone))
+            d.seat = .Going
+        }
+        .HangUp => {
+            if d.seat == Seat.Waiting { d.seat = .Off } else {
+                b.leave(1, z.depart(me, d.zone))
+                d.seat = .Going
+            }
+        }
+        .Tick => b.tick(5)
+        .Answer => {
+            let post = d.post
+            d.post = .Nothing
+            match post {
+                .Loaded { row } => {
+                    b.loaded(1, row.version)
+                    let arrival = z.admit(1, .Some(bytes_of(row)))
+                    if d.seat == Seat.Waiting && arrival is .Here { character, claim } {
+                        d.value = character.data[0]
+                        d.seat = if m.unclaimed { .Playing } else { .Claiming }
+                        if !m.unclaimed { b.save(1, claim.clone()) }
+                    } else {
+                        // Not ours, or nobody is waiting any more. Nothing was claimed, so let go.
+                        b.lost(1)
+                        d.seat = .Off
+                    }
+                }
+                .LoadFailed => {
+                    b.load_failed(1)
+                    d.seat = .Off
+                }
+                .Saved { row } => {
+                    b.saved(1)
+                    t.promised = std.num.max(t.promised, row.value)
+                    if d.seat == Seat.Claiming { d.seat = .Playing }
+                    if d.seat == Seat.Going && !b.pages.contains(1) { d.seat = .Off }
+                }
+                .SaveFailed => b.save_failed(1, 0)
+                .Refused => {
+                    b.lost(1)
+                    d.seat = .Off
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if d.seat is .Off | .Going | .Waiting { d.value = 0 }
+    close_books(mut d, b)
+    t.desks[a.who] = d
+}
+
+/// Shifts versions so the stored record is at `NOW`, and forgets what can no longer matter.
+priv fn settle_versions(mut t: Town) {
+    let at = t.row.version
+    t.row.version = NOW
+    t.late.retain { l => l.version == at + 1 }
+    for l in mut t.late { l.version = NOW + 1 }
+    for d in mut t.desks {
+        if d.page is .Some(p) { d.page = .Some(PageCopy { version: shifted(p.version, at), ..p }) }
+        d.post = match d.post {
+            .Save { row } => .Save { row: Row { version: shifted(row.version, at), ..row } }
+            .Loaded { row } => .Loaded { row: Row { version: shifted(row.version, at), ..row } }
+            // Only its value is read from here on.
+            .Saved { row } => .Saved { row: Row { version: NOW, zone: 0, holder: 0, value: row.value } }
+            other => other
+        }
+    }
+}
+
+/// Refused is refused: two versions behind is no different from ten.
+priv fn shifted(version: u64, at: u64) -> u64 { if version + 2 <= at { NOW - 2 } else { version + NOW - at } }
+
+impl verify.Model<Town, Act> for Handoff {
+    fn init(m: Self, mut out: Vec<Town>) {
+        let other = if m.twins { Desk { zone: 1, holder: if m.same_holder { 11 } else { 31 } } } else { Desk { zone: 2, holder: 21 } }
+        let desks: Vec<Desk> = [Desk { zone: 1, holder: 11 }, other]
+        out.push(Town { row: Row { version: NOW, zone: 1, holder: 0, value: 0 }, late: [], desks: move desks, promised: 0 })
+    }
+
+    fn actions(m: Self, t: Town, mut out: Vec<Act>) {
+        for late in 0..t.late.len() { out.push(Act { who: 0, deed: .Land { late } }) }
+        for who in 0..t.desks.len() {
+            let d = t.desks[who]
+            match d.seat {
+                .Off | .Going => out.push(Act { who, deed: .Login })
+                .Waiting | .Claiming => out.push(Act { who, deed: .HangUp })
+                .Playing => {
+                    if d.value < TOP { out.push(Act { who, deed: .Play }) }
+                    out.push(Act { who, deed: .Save })
+                    out.push(Act { who, deed: .Go { zone: 1 } })
+                    out.push(Act { who, deed: .Go { zone: 2 } })
+                }
+            }
+            match d.post {
+                .Nothing => {}
+                .Load => {
+                    out.push(Act { who, deed: .Carry { fault: .Fine } })
+                    out.push(Act { who, deed: .Carry { fault: .Lost } })
+                }
+                .Save { .. } => {
+                    out.push(Act { who, deed: .Carry { fault: .Fine } })
+                    out.push(Act { who, deed: .Carry { fault: .Lost } })
+                    out.push(Act { who, deed: .Carry { fault: .Unanswered } })
+                    if t.late.len() < 2 { out.push(Act { who, deed: .Carry { fault: .Late } }) }
+                }
+                _ => out.push(Act { who, deed: .Answer })
+            }
+            if d.page is .Some(p) { if p.retry { out.push(Act { who, deed: .Tick }) } }
+            if !d.crashed && !m.twins { out.push(Act { who, deed: .Crash }) }
+        }
+    }
+
+    fn step(m: Self, t: Town, a: Act) -> Option<Town> {
+        let next = t.clone()
+        match a.deed {
+            .Land { late } => {
+                next.row = t.late[late]
+                next.late.clear()
+            }
+            .Crash => {
+                let d = t.desks[a.who]
+                // What it had sent may still arrive.
+                if d.post is .Save { row } { if next.late.len() < 2 { next.late.push(row) } }
+                next.desks[a.who] = Desk { zone: d.zone, holder: d.holder + 1, crashed: true }
+            }
+            .Carry { fault } => carry(mut next, a.who, fault)
+            _ => act(mut next, a, m)
+        }
+        settle_versions(mut next)
+        .Some(move next)
+    }
+
+    fn check(m: Self, t: Town, mut broken: Vec<verify.FailureId>) {
+        let playing: u64 = 0
+        let writers: u64 = 0
+        for d in t.desks {
+            if d.seat != Seat.Playing { continue }
+            playing += 1
+            let .Some(p) = d.page else { broken.push(broke("plays without a page in the books")); continue }
+            if p.version == NOW {
+                writers += 1
+                if t.row.zone != d.zone || (!m.unclaimed && t.row.holder != d.holder) { broken.push(broke("plays a character that belongs elsewhere")) }
+            }
+            if !m.twins && d.value < t.promised { broken.push(broke("player lost saved progress")) }
+        }
+        if !m.twins && playing > 1 { broken.push(broke("in two zones")) }
+        if writers > 1 { broken.push(broke("two servers can save")) }
+        if t.row.value < t.promised { broken.push(broke("database lost saved progress")) }
+        if !can_come_back(t) { broken.push(broke("in no zone")) }
+    }
+}
+
+priv fn broke(what: str) -> verify.FailureId { verify.FailureId.invariant("check", .Custom(what.clone())) }
+
+impl verify.Named<Act> for Handoff {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+/// Lets one server finish everything it has begun, with a database that answers.
+priv fn run_out(mut t: Town, who: u64) {
+    for _ in 0..12 {
+        if t.desks[who].post is .Load | .Save { .. } { carry(mut t, who, .Fine) }
+        if t.desks[who].post != Post.Nothing { act(mut t, Act { who, deed: .Answer }, Handoff {}) }
+        else { act(mut t, Act { who, deed: .Tick }, Handoff {}) }
+    }
+}
+
+/// Once the database answers again, the zone the record names can always take the player in.
+priv fn can_come_back(town: Town) -> bool {
+    let t = town.clone()
+    for who in 0..t.desks.len() {
+        run_out(mut t, who)
+        // A server that was replaced finds out when it next saves.
+        if t.desks[who].seat == Seat.Playing {
+            act(mut t, Act { who, deed: .Save }, Handoff {})
+            run_out(mut t, who)
+        }
+    }
+    for who in 0..t.desks.len() {
+        if t.desks[who].zone != t.row.zone { continue }
+        if t.desks[who].seat is .Off {
+            act(mut t, Act { who, deed: .Login }, Handoff {})
+            run_out(mut t, who)
+        }
+        return t.desks[who].seat == Seat.Playing
+    }
+    // With twins, nobody runs zone 2 here. The other check covers entering it.
+    t.row.zone == 2
+}
+
+priv fn walk(m: Handoff) -> verify.Proof<Act> {
+    let found = verify.spec<Handoff, Town, Act>(m).try_explore(verify.ExploreOptions {})
+    found.verdict.clone()
+}
+
+@timeout(ms: 300_000)
+test "a character is always in exactly one zone, whatever fails" {
+    walk(Handoff {}).assert_proved()
+}
+
+@timeout(ms: 300_000)
+test "a server that was replaced and wakes up can't overwrite its successor" {
+    walk(Handoff { twins: true }).assert_proved()
+}
+
+test "entering a zone without storing a claim would put a player in two zones" {
+    walk(Handoff { unclaimed: true }).assert_violated()
+}
+
+test "two servers that write the same claim would both play the character" {
+    walk(Handoff { twins: true, same_holder: true }).assert_violated()
+}
