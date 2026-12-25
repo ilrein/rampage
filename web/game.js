@@ -1,9 +1,11 @@
 // The arena in a browser: reads the keys, asks the server to move, and draws what it answers.
 import { BYE, Session, encodeHello } from "./protocol.js";
+import { LANE_EVENTS, decodeEvent, encodeAccept, encodeAsk, encodeCancel, encodeConfirm, encodeOffer } from "./trade.js";
 import { Trail, Walker } from "./motion.js";
 
-const PLAYER = 1, WOLF = 2, ATTACK = 1;
+const PLAYER = 1, WOLF = 2, GOLD = 3, ATTACK = 1;
 const FULL_HP = 100;
+const ARMS_LENGTH = 5; // metres between two players who trade, as there
 const REACH = 2; // metres, as in examples/arena/game.blood
 const LANE_CHAT = 1;
 const LONGEST_LINE = 200; // bytes, as in the arena
@@ -166,6 +168,7 @@ function step() {
 // --- Chat -------------------------------------------------------------------------------------
 
 function onMail(lane, body) {
+  if (lane === LANE_EVENTS) return onEvent(decodeEvent(body));
   if (lane !== LANE_CHAT || body.length < 5) return;
   const id = new DataView(body.buffer, body.byteOffset).getUint32(0, true);
   const text = new TextDecoder().decode(body.subarray(4));
@@ -196,6 +199,95 @@ $("words").addEventListener("keydown", (e) => {
   e.stopPropagation(); // letters are words here, not steps
   if (e.key === "Escape") $("words").blur();
 });
+
+// --- Gold and trading -------------------------------------------------------------------------
+
+let purse = 0n;
+/** Who asked us to trade and hasn't had an answer. */
+let asker = null;
+/** The newest table the server showed us, while a trade is open. */
+let table = null;
+/** When what they give last changed. */
+let changedAt = 0;
+/** After a change, Agree waits this long, so nobody can swap the goods under a moving finger. */
+const LOOK_MS = 1000;
+
+const send = (body) => session.mail(LANE_EVENTS, body);
+
+function onEvent(e) {
+  if (!e) return;
+  if (e.what === "purse") purse = e.gold;
+  // The first to ask stays on screen: another name must not slip under the button.
+  if (e.what === "asked" && !table && !asker) {
+    asker = { id: e.other, at: performance.now() };
+    $("asker").textContent = `${nameOf(e.other)} wants to trade with you.`;
+  }
+  if (e.what === "table") {
+    if (!table) { asker = null; held.clear(); $("amount").value = "0"; $("partner").textContent = `Trade with ${nameOf(e.other)}`; }
+    if (!table || table.theirs !== e.theirs) changedAt = performance.now();
+    table = e;
+  }
+  if (e.what === "off") {
+    if (table) toast("The trade is off");
+    if (table || asker?.id === e.other) endTrade();
+  }
+  if (e.what === "done") { toast("Traded"); endTrade(); }
+}
+
+function endTrade() {
+  table = asker = null;
+  if ($("table").contains(document.activeElement)) document.activeElement.blur();
+}
+
+/** The amount in the box, or null if it isn't one we could give. */
+function typedOffer() {
+  const words = $("amount").value;
+  if (!/^[0-9]{1,19}$/.test(words)) return null;
+  const n = BigInt(words);
+  return n <= purse ? n : null;
+}
+
+function showTrade(now) {
+  if (session?.phase !== "playing") table = asker = null;
+  if (asker && now - asker.at > 15_000) asker = null;
+  $("asked").hidden = asker === null;
+  $("table").hidden = table === null;
+  $("gold").textContent = purse;
+  if (!table) return;
+  const typed = typedOffer();
+  $("theirs").textContent = table.theirs;
+  $("offer").querySelector("button").disabled = typed === null || typed === table.mine;
+  $("agree").disabled = table.iAgreed || typed !== table.mine || now - changedAt < LOOK_MS;
+  $("deal").textContent = typed === null ? `You have ${purse} gold.`
+    : typed !== table.mine ? `On the table from you: ${table.mine}. Press Offer to change it.`
+    : table.iAgreed ? "Waiting for them to agree."
+    : table.theyAgreed ? "They agree. Do you?"
+    : "Both of you have to agree.";
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  if (session?.phase !== "playing" || !me || table) return;
+  const eye = walker.at(performance.now());
+  const x = eye.x + (e.clientX - width / 2) / scale * 1000, y = eye.y + (e.clientY - height / 2) / scale * 1000;
+  const far = (p) => Math.hypot(p.x - x, p.y - y);
+  const hit = trail.at(performance.now(), session.tickHz)
+    .filter((p) => p.kind === PLAYER && p.id !== session.entity && far(p) < 1500)
+    .sort((a, b) => far(a) - far(b))[0];
+  if (!hit) return;
+  if (Math.hypot(hit.x - eye.x, hit.y - eye.y) > ARMS_LENGTH * 1000) return toast(`Walk up to ${nameOf(hit.id)} to trade`);
+  send(encodeAsk(hit.id));
+  toast(`You asked ${nameOf(hit.id)} to trade`);
+});
+$("accept").addEventListener("click", () => { if (asker) send(encodeAccept(asker.id)); asker = null; });
+$("ignore").addEventListener("click", () => { asker = null; });
+$("offer").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const n = typedOffer();
+  if (table && n !== null) send(encodeOffer(n));
+});
+$("agree").addEventListener("click", () => { if (table) send(encodeConfirm(table.revision)); });
+$("stop").addEventListener("click", () => send(encodeCancel()));
+$("table").addEventListener("keydown", (e) => e.stopPropagation()); // typing isn't walking
 
 // --- Input ------------------------------------------------------------------------------------
 
@@ -268,6 +360,7 @@ const touch = matchMedia("(pointer: coarse)").matches;
 if (touch) $("words").placeholder = "Say something";
 
 function showStatus(now) {
+  showTrade(now);
   const playing = session?.phase === "playing" && me !== null;
   $("cover").hidden = playing;
   $("chat").hidden = !playing;
@@ -294,7 +387,7 @@ function showStatus(now) {
   $("health").setAttribute("aria-valuenow", me.hp);
   $("hp").textContent = me.hp;
   $("place").textContent = `${Math.round(me.x / 1000)} m east, ${Math.round(me.y / 1000)} m south`;
-  const others = trail.newest().seen.length - 1;
+  const others = trail.newest().seen.filter((e) => e.kind !== GOLD).length - 1;
   $("line").textContent = `${others} nearby${ping === null ? "" : ` · ${Math.round(ping)} ms`}`;
 }
 
@@ -365,6 +458,23 @@ function drawGround(cx, cy, edge) {
       }
     }
   }
+}
+
+function drawGold(e, x, y) {
+  g.strokeStyle = "#7a5613";
+  g.lineWidth = Math.max(1, scale * 0.06);
+  for (const [dx, dy] of [[-0.28, 0.1], [0.26, 0.14], [0, -0.12]]) {
+    g.fillStyle = "#ffd766";
+    g.beginPath();
+    g.ellipse(x + dx * scale, y + dy * scale, 0.3 * scale, 0.22 * scale, 0, 0, 7);
+    g.fill();
+    g.stroke();
+  }
+  g.font = "700 12px ui-rounded, system-ui, sans-serif";
+  g.textAlign = "center";
+  g.textBaseline = "bottom";
+  g.fillStyle = "#ffd766";
+  g.fillText(e.hp, x, y - 0.45 * scale);
 }
 
 function drawEntity(e, x, y, now) {
@@ -461,8 +571,10 @@ function draw() {
   const place = (e) => [(e.x / 1000 - cx) * scale + width / 2, (e.y / 1000 - cy) * scale + height / 2];
   const everyone = trail.at(now, session.tickHz);
   const shown = new Set();
+  for (const e of everyone) if (e.kind === GOLD) drawGold(e, ...place(e)); // it lies under everyone's feet
   for (const e of everyone.sort((a, b) => a.y - b.y)) {
     shown.add(e.id);
+    if (e.kind === GOLD) continue;
     if (e.id === session.entity) continue;
     turn(e.id, e.vx, e.vy);
     drawEntity(e, ...place(e), now);

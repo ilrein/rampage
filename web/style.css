@@ -26,6 +26,21 @@ canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
 #health.low i { background: var(--hurt); }
 #place { color: var(--quiet); text-align: right; }
 
+#purse { margin-left: 10px; }
+#purse b { color: var(--you); }
+
+.card { position: fixed; left: 50%; top: 62%; transform: translateX(-50%); width: min(340px, calc(100% - 40px)); padding: 16px; border-radius: 12px; background: #14211cf2; }
+.card h2 { font-size: 17px; margin-bottom: 10px; }
+.card p { margin-bottom: 10px; }
+.card button { padding: 9px 16px; border: 0; border-radius: 8px; background: var(--you); color: #14211c; font: inherit; font-weight: 700; cursor: pointer; }
+.card button.plain { background: #ffffff1f; color: var(--ink); }
+.card button:disabled { opacity: .45; cursor: default; }
+#offer { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+#offer label, #table p span { min-width: 74px; display: inline-block; color: var(--quiet); }
+#amount { width: 100px; padding: 8px 10px; border: 1px solid #ffffff2e; border-radius: 8px; background: #0005; color: var(--ink); font: inherit; font-size: 16px; user-select: text; -webkit-user-select: text; }
+#theirs { color: var(--you); }
+#deal { color: var(--quiet); font-size: 14px; }
+
 #line {
   position: fixed; right: max(20px, env(safe-area-inset-right)); top: max(20px, env(safe-area-inset-top));
   padding: 6px 12px; border-radius: 8px; background: var(--shade); color: var(--quiet);
@@ -79,6 +94,7 @@ kbd.wide { margin-left: 14px; padding-inline: 14px; }
 #stick i { position: absolute; left: 50%; top: 50%; width: 56px; height: 56px; margin: -28px; border-radius: 50%; background: #f1ecd9b3; }
 #strike { position: fixed; right: max(28px, env(safe-area-inset-right)); bottom: max(52px, env(safe-area-inset-bottom)); width: 100px; height: 100px; border: 0; border-radius: 50%; background: var(--hurt); color: #fff; font: inherit; font-weight: 700; touch-action: none; }
 #strike:active, #strike.on { filter: brightness(1.25); }
+@media (pointer: coarse) { .card { top: 36%; } }
 @media (max-width: 560px) {
   #line { top: calc(max(20px, env(safe-area-inset-top)) + 76px); right: auto; left: max(20px, env(safe-area-inset-left)); }
 }
