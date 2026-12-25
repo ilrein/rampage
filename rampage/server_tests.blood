@@ -20,9 +20,9 @@ priv fn Shelf.serve(mut db: Shelf, mut server: rampage.Server<Meadow>, fd: std.o
                     server.loaded(fd, character, 0, .None)
                 }
             }
-            .Save { character, version, data } => {
-                db.rows.insert(character, (version, data.clone()))
-                server.saved(fd, character)
+            .Save { ticket, records } => {
+                for r in records { db.rows.insert(r.character, (r.version, r.data.clone())) }
+                server.saved(fd, ticket)
             }
         }
     }
