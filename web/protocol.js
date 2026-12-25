@@ -24,6 +24,17 @@ export function encodeMove(ack, input) {
   return v.buffer;
 }
 
+const fromHex = (hex) => Uint8Array.from(hex.match(/../g) ?? [], (h) => parseInt(h, 16));
+
+/** The first message on every connection says who we are: a login's grant, or a guest's secret. */
+export function encodeHello({ grant, guest }) {
+  const body = fromHex(grant ?? guest);
+  const b = new Uint8Array(1 + body.length);
+  b[0] = grant ? 1 : 2;
+  b.set(body, 1);
+  return b.buffer;
+}
+
 export function encodeMail(lane, body) {
   const b = new Uint8Array(2 + body.length);
   b.set([MSG_MAIL, lane]);

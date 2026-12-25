@@ -25,7 +25,15 @@
 
 <section id="cover">
   <h1>Rampage</h1>
-  <p id="status">Connecting…</p>
+  <p id="status" role="status" hidden></p>
+  <form id="door">
+    <label>Name <input id="name" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="20" required></label>
+    <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+    <p id="trouble" role="alert"></p>
+    <button id="login" type="submit">Log in</button>
+    <button id="signup" type="button" class="plain">Create account</button>
+    <button id="guest" type="button" class="plain">Play as guest</button>
+  </form>
   <button id="again" hidden>Play here instead</button>
 </section>
 

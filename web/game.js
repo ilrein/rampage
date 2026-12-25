@@ -1,5 +1,5 @@
 // The arena in a browser: reads the keys, asks the server to move, and draws what it answers.
-import { BYE, Session } from "./protocol.js";
+import { BYE, Session, encodeHello } from "./protocol.js";
 import { Trail, Walker } from "./motion.js";
 
 const PLAYER = 1, WOLF = 2, ATTACK = 1;
@@ -31,6 +31,27 @@ let opened = 0;
 let timer = 0;
 let timerHz = 0;
 
+/**
+ * Who plays: null until they choose, then { guest: true } or { name, password }. A login is good for
+ * one connection, so coming back needs the password again. It lives here only, never in storage.
+ */
+let who = null;
+
+/** Asks the accounts service. Answers its JSON, or throws an Error with words for the player. */
+async function ask(path, { name, password }) {
+  let answer;
+  try {
+    answer = await fetch(path, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, password }),
+    });
+  } catch { throw new Error("Can’t reach the server. Try again in a moment."); }
+  const said = await answer.json().catch(() => ({}));
+  if (answer.ok) return said;
+  const words = typeof said.message === "string" ? said.message : "accounts aren’t available here, but you can play as a guest";
+  // Being refused for these won't get better by trying again.
+  throw Object.assign(new Error(`${words[0].toUpperCase()}${words.slice(1)}.`), { final: answer.status < 429 });
+}
+
 /** A secret that stands for this browser's character, so that it's still ours next time. */
 function guest() {
   let id = null;
@@ -43,13 +64,21 @@ function guest() {
 }
 const guestId = guest();
 
-function connect() {
+/** Connects as `who`, and again whenever the connection drops. */
+async function connect() {
+  let hello = { guest: guestId };
+  if (who.password) {
+    try { hello = { grant: (await ask("/login", who)).grant }; } catch (e) {
+      if (e.final) leaveArena(e.message); else again(e.message);
+      return;
+    }
+  }
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-  const mine = new WebSocket(`${scheme}//${location.host}/ws?guest=${guestId}`);
+  const mine = new WebSocket(`${scheme}//${location.host}/ws`);
   socket = mine;
   mine.binaryType = "arraybuffer";
   session = new Session((message) => { if (mine.readyState === WebSocket.OPEN) mine.send(message); }, { snapshot: onSnapshot, mail: onMail });
-  mine.onopen = () => { opened = performance.now(); };
+  mine.onopen = () => { opened = performance.now(); trouble = ""; mine.send(encodeHello(hello)); };
   mine.onmessage = (e) => {
     session.receive(e.data, performance.now());
     if (session.phase === "playing") retry = 500;
@@ -58,11 +87,44 @@ function connect() {
     opened = 0;
     if (session.phase !== "over") { session.phase = "over"; session.why = null; }
     // Coming back by ourselves would throw the other tab out, and it us, for ever.
-    if (session.why === BYE.ELSEWHERE) return;
-    setTimeout(connect, retry);
-    retry = Math.min(retry * 2, 8000);
+    if (session.why !== BYE.ELSEWHERE) again("");
   };
 }
+
+/** What last went wrong while logging in again. */
+let trouble = "";
+function again(words) {
+  trouble = words;
+  setTimeout(connect, retry);
+  retry = Math.min(retry * 2, 8000);
+}
+
+/** Back to the form. */
+function leaveArena(words) {
+  who = null;
+  $("trouble").textContent = words;
+}
+
+async function enter(as, path) {
+  if (who || $("login").disabled) return;
+  $("trouble").textContent = "";
+  if (path) {
+    for (const b of $("door").querySelectorAll("button")) b.disabled = true;
+    try { await ask(path, as); } catch (e) { $("trouble").textContent = e.message; return; } finally {
+      for (const b of $("door").querySelectorAll("button")) b.disabled = false;
+    }
+  }
+  who = as;
+  me = null;
+  retry = 500;
+  trouble = "";
+  document.activeElement?.blur(); // so that keys walk
+  connect();
+}
+const typed = () => ({ name: $("name").value.trim(), password: $("password").value });
+$("door").addEventListener("submit", (e) => { e.preventDefault(); enter(typed()); });
+$("signup").addEventListener("click", () => { if ($("door").reportValidity()) enter(typed(), "/signup"); });
+$("guest").addEventListener("click", () => enter({ guest: true }));
 $("again").addEventListener("click", () => { session.why = null; connect(); });
 
 function onSnapshot(snap) {
@@ -85,13 +147,14 @@ function jumped(a, b) { return Math.hypot(a.x - b.x, a.y - b.y) > 10_000; }
 
 function step() {
   const now = performance.now();
-  if (timerHz !== session.tickHz) {
+  const hz = session?.tickHz ?? 20;
+  if (timerHz !== hz) {
     clearInterval(timer);
-    timerHz = session.tickHz;
+    timerHz = hz;
     timer = setInterval(step, 1000 / timerHz);
   }
   const input = readInput();
-  if (socket.readyState === WebSocket.OPEN) {
+  if (socket?.readyState === WebSocket.OPEN) {
     const seq = session.tick(now, input);
     if (session.phase === "over") socket.close();
     if (seq === 1) sentAt.clear(); // joined afresh
@@ -154,7 +217,7 @@ function readInput() {
 }
 
 addEventListener("keydown", (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.ctrlKey || e.metaKey || e.altKey || session?.phase !== "playing") return;
   if (e.code === "Enter" && !$("chat").hidden) { e.preventDefault(); $("words").focus(); return; }
   if (!KEYS[e.code] && e.code !== "Space") return;
   e.preventDefault();
@@ -205,15 +268,19 @@ const touch = matchMedia("(pointer: coarse)").matches;
 if (touch) $("words").placeholder = "Say something";
 
 function showStatus(now) {
-  const playing = session.phase === "playing" && me !== null;
+  const playing = session?.phase === "playing" && me !== null;
   $("cover").hidden = playing;
   $("chat").hidden = !playing;
-  $("again").hidden = session.why !== BYE.ELSEWHERE;
+  $("again").hidden = who === null || session?.why !== BYE.ELSEWHERE;
+  $("door").hidden = who !== null;
+  $("status").hidden = who === null;
   $("vitals").hidden = $("line").hidden = !playing;
   $("keys").hidden = !playing || touch;
   $("stick").hidden = $("strike").hidden = !playing || !touch;
   if (!playing) {
-    $("status").textContent = session.why === BYE.ELSEWHERE ? "You’re playing in another tab."
+    $("status").textContent = trouble ? `${trouble} Trying again…`
+      : session === null ? "Joining the arena…"
+      : session.why === BYE.ELSEWHERE ? "You’re playing in another tab."
       : session.why === BYE.FULL ? "The arena is full. Trying again…"
       : session.why === BYE.LATER ? "The game server isn’t answering. Trying again…"
       : !opened ? "Can’t reach the gateway. Trying again…"
@@ -386,7 +453,7 @@ function turn(id, dx, dy) {
 
 function draw() {
   requestAnimationFrame(draw);
-  if (!trail.newest() || !me) return;
+  if (!trail.newest() || !me || !session) return;
   const now = performance.now();
   const eye = walker.at(now);
   const cx = eye.x / 1000, cy = eye.y / 1000;
@@ -410,6 +477,5 @@ function draw() {
 }
 
 resize();
-connect();
 step();
 draw();
