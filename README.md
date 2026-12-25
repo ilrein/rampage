@@ -3,7 +3,10 @@
 An experimental server framework for massively multiplayer online role-playing games, written in
 [Blood](https://github.com/anomalyco/blood).
 
-![Wolves drop gold, and two players trade it, in the browser](docs/arena.png)
+![Two browsers side by side. Ada plays on server 1 and Bram on server 2, a few metres apart. They whisper and share a guild chat.](docs/two-servers.png)
+
+*One world on two servers. Ada and Bram play on different game servers, and can still whisper, share a guild
+and walk over to each other through the blue light.*
 
 You write the rules of the game. Rampage runs the world at a fixed tick, logs players in, encrypts
 their traffic, sends each of them only what is near them, delivers chat, and saves their characters.
@@ -46,6 +49,34 @@ Neither speaks HTTPS, so passwords would cross the network in the clear. For any
 web server that does HTTPS in front of the gateway. If it adds `X-Forwarded-For`, set `RAMPAGE_BEHIND_PROXY=1`,
 or all players share one limit on login attempts.
 
+### One world on two servers
+
+Two arenas side by side, with guilds and whispers that reach across. Each line needs its own terminal, and all of
+them these settings:
+
+```sh
+export RAMPAGE_KEY=...                                 # 64 hex digits, the same everywhere
+export RAMPAGE_ROW=127.0.0.1:7777,127.0.0.1:7778       # the servers, from west to east
+export RAMPAGE_HALL=127.0.0.1:7700                     # where guilds and whispers live
+export RAMPAGE_DB=world.db
+```
+```sh
+blood run --release social.main -- 7700 guilds.db
+RAMPAGE_FIELD=1 blood run --release arena.server.main -- 0 60 120
+RAMPAGE_FIELD=2 blood run --release arena.server.main -- 0 60 120
+blood run --release gateway.main
+```
+
+Walk east until you meet the blue light: behind it, the other server runs the world. In the chat, type:
+
+| | |
+|---|---|
+| `/w Bram hello` | Whisper to someone, wherever they are. `/r` answers the last whisper |
+| `/guild create Night Owls` | Found a guild |
+| `/guild invite Bram` | Invite someone, who then types `/guild accept` or `/guild decline` |
+| `/g hello` | Talk to your guild |
+| `/guild list`, `leave`, `kick`, `promote`, `demote`, `lead` | Run it |
+
 ## Write a game
 
 A game is a type that implements `rampage.Game`:
@@ -83,9 +114,12 @@ impl rampage.Game for Meadow {
 The compiler holds you to it: these functions can't reach the network, a file or the clock, so a game
 rule can never make the world wait, and tests can replay any moment exactly.
 
-[`examples/arena`](examples/arena) is a whole game: movement, wolves, attacks, gold and trading, with a
-server and load-test bots. [`examples/zones`](examples/zones) splits one world over two servers. Run each line in
-its own terminal and watch a player walk back and forth across the border:
+![Wolves drop gold, and two players trade it, in the browser](docs/arena.png)
+
+[`examples/arena`](examples/arena) is a whole game: movement, wolves, attacks, gold, trading and guilds, with a
+server and load-test bots. [`examples/zones`](examples/zones) is the shortest
+example of a world on two servers. Run each line in its own terminal and watch a player walk back and forth across
+the border:
 
 ```sh
 blood run --release zones.server.main -- 1 zones.db
@@ -124,12 +158,18 @@ blood run --release zones.walker.main
   their screen, whatever their delay.
 - **More than one server.** A world can be split into zones, each run by its own process. A player's last save is
   stored before the next server lets them in, so a character is never in two places.
+- **Friends across servers.** One small server, the hall, knows who is online where and keeps the guilds. The game
+  servers log in to it like players do, so those lines are encrypted and guaranteed too. A message for someone who is
+  just walking from one server to the next waits until they arrive. If the hall goes down, the game goes on without
+  guilds and whispers until it's back.
+- **Promises are stored first.** Nobody hears that they founded or joined a guild before the database has it.
 - **Limits on everyone.** What one player can send in a tick is capped, so a modified client can't slow the
   others down.
 - **Whole-number positions**, in millimetres, so movement is the same on every machine.
 
-The tests run the real server and real clients on Blood's simulated network and clock, dropping one
-packet in three and delaying the rest by up to 120 ms. Two more try every order in which saves, crashes and
+The tests run the real server and real clients on Blood's simulated network and clock, dropping up to one
+packet in three and delaying the rest by up to 120 ms. In one of them, two players keep crossing between two servers while
+they whisper, and every line has to arrive exactly once. Two more try every order in which saves, crashes and
 handoffs of a character can happen in a small model of two zones, and play long random games of trades, handoffs and
 crashes, checking after every step that no coin was copied or lost.
 
@@ -138,6 +178,7 @@ crashes, checking after every step that no coin was copied or lost.
 | [`rampage`](rampage) | The server, the client, the protocol and the world |
 | [`store`](store) | Saved characters, in SQLite, PostgreSQL or memory |
 | [`cluster`](cluster) | Splitting the world over several servers |
+| [`social`](social) | Guilds and private messages across servers |
 | [`accounts`](accounts) | Names, passwords and login tickets |
 | [`gateway`](gateway), [`web`](web) | Playing in a browser |
 | [`examples`](examples) | A small game with bots to load it, and a world on two servers |
@@ -162,7 +203,8 @@ of them weren't in the game at the end.
 
 ## What's next
 
-- **Things that span servers:** guilds, private messages, auctions.
+- **Seeing across the border.** Today you see the players on the other server only once you're there.
+- **More that spans servers:** parties, friend lists, auctions.
 - **Interest by importance:** update a party member or a target more often than a passer-by.
 - **Bigger tests**, over the real internet and with bots on other machines.
 - **An audit** of everything about tickets and encryption.
