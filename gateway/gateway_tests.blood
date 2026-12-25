@@ -51,14 +51,20 @@ test "bad frames are refused before their payload arrives" {
 }
 
 test "a request is a WebSocket only when every header agrees" {
-    let good = "GET /ws?guest=0123456789abcdef0123456789ABCDEF HTTP/1.1\r\nHost: x\r\nupgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let good = "GET /ws HTTP/1.1\r\nHost: x\r\nupgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     let .Some(r) = gateway.parse_request(good) else { return assert false }
-    assert r.method == "GET" && r.path == "/ws" && r.socket_key is .Some(_) && r.guest is .Some(_)
+    assert r.method == "GET" && r.path == "/ws" && r.socket_key is .Some(_)
     let .Some(old) = gateway.parse_request(good.replace("13", "8")) else { return assert false }
     assert old.socket_key is .None
-    for q in ["", "?guest=", "?guest=0123456789abcdef0123456789abcdeg", "?a=1"] {
-        let .Some(r) = gateway.parse_request("GET /ws$q HTTP/1.1\r\n\r\n") else { return assert false }
-        assert r.path == "/ws" && r.guest is .None
+    let post = "POST /login HTTP/1.1\r\nContent-Length: 12\r\nX-Forwarded-For: evil, 10.0.0.1\r\n"
+    let .Some(p) = gateway.parse_request("$post\r\n") else { return assert false }
+    assert p.body == .Some(12) && p.forwarded == .Some("10.0.0.1")
+    // Two lengths, or an address that isn't one, could smuggle something into our own request.
+    let .Some(p) = gateway.parse_request("${post}Content-Length: 13\r\nX-Forwarded-For: a\"b\r\n\r\n") else { return assert false }
+    assert p.body is .None && p.forwarded is .None
+    for bad in ["", "-1", "1234567", "0x10", "1 2"] {
+        let .Some(p) = gateway.parse_request("POST / HTTP/1.1\r\nContent-Length: $bad\r\n\r\n") else { return assert false }
+        assert p.body is .None
     }
     for bad in ["", "\r\n\r\n", "GET\r\n\r\n", "GET /\r\n\r\n", "GET / HTTP/1.0\r\n\r\n"] {
         assert gateway.parse_request(bad) is .None
@@ -79,6 +85,13 @@ priv fn browse(port: u16, text: str) -> std.os.Fd needs { std.sys.Net } fails { 
 
 priv const UPGRADE: str = " HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
 priv const KEY: [u8; 32] = [9; 32]
+
+/// The first message of a guest.
+priv fn guest_hello() -> std.bytes.Bytes {
+    let hello = std.bytes.Bytes.new()
+    push_masked(mut hello, 0x82, b"\x02\x01\x23\x45\x67\x89\xab\xcd\xef\x01\x23\x45\x67\x89\xab\xcd\xef")
+    hello
+}
 
 /// A field where nobody has to do anything, and what is said is heard by all.
 @derive(Copy)
@@ -170,8 +183,9 @@ test "a browser joins, walks, talks, and leaves when its tab closes" {
         collect(page, mut b)
         assert std.bytes.ends_with(b, b"\r\n\r\nhello") && g.connections() == 0
 
-        let player = browse(g.port()?, "GET /ws?guest=0123456789abcdef0123456789abcdef$UPGRADE")?
+        let player = browse(g.port()?, "GET /ws$UPGRADE")?
         defer std.sys.Net.close_quiet(move player)
+        std.sys.Net.send(player, guest_hello())?
         play(mut server, fd, mut g, 10)?
         assert server.players() == 1
         assert server.world.entities[0].character == gateway.guest_character(b"0123456789abcdef0123456789abcdef")
@@ -196,8 +210,9 @@ test "a browser joins, walks, talks, and leaves when its tab closes" {
         assert heard.filter({ m => m[0] == rampage.MSG_MAIL }) == [b"\x05\x01hey".to_vec()]
 
         // The same guest in another tab takes over, and nothing follows the first tab's close frame.
-        let tab = browse(g.port()?, "GET /ws?guest=0123456789abcdef0123456789abcdef$UPGRADE")?
+        let tab = browse(g.port()?, "GET /ws$UPGRADE")?
         defer std.sys.Net.close_quiet(move tab)
+        std.sys.Net.send(tab, guest_hello())?
         play(mut server, fd, mut g, 10)?
         b.clear()
         collect(player, mut b)
@@ -233,8 +248,9 @@ test "a browser is told when the server doesn't answer, and silent connections a
     } {
         let g = gateway.Gateway.open(local(), move gateway.Config { server: std.sys.SocketAddr.localhost(9), key: KEY, max_conns: 2 }, [])?
         defer g.close()
-        let player = browse(g.port()?, "GET /ws?guest=0123456789abcdef0123456789abcdef$UPGRADE")?
+        let player = browse(g.port()?, "GET /ws$UPGRADE")?
         defer std.sys.Net.close_quiet(move player)
+        std.sys.Net.send(player, guest_hello())?
         let mute = browse(g.port()?, "GET ")?
         defer std.sys.Net.close_quiet(move mute)
         let extra = browse(g.port()?, "GET ")?
@@ -250,5 +266,97 @@ test "a browser is told when the server doesn't answer, and silent connections a
         std.sim.ClockCtrl.advance(2_000_000_000)
         for _ in 0..3 { g.step(0)? }
         assert g.connections() == 0
+    }
+}
+
+test "a browser logs in through the accounts service and plays with its grant" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic, std.sys.Random.Live,
+    } {
+        let fd = open_server_socket()?
+        defer std.sys.Net.close_quiet(move fd)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let server = rampage.Server.new(Meadow {}, KEY, 1, rampage.Config { world_size: 100_000 })?
+        let desk = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move desk)
+        let accounts = std.sys.SocketAddr.localhost(std.sys.Net.local_port(desk)?)
+        let g = gateway.Gateway.open(
+            local(), move gateway.Config { server: addr, key: KEY, accounts: .Some(accounts), behind_proxy: true }, [],
+        )?
+        defer g.close()
+
+        let form = browse(g.port()?, "POST /login HTTP/1.1\r\nX-Forwarded-For: 9.9.9.9, 10.0.0.1\r\nContent-Length: 11\r\n\r\n{\"name\"")?
+        defer std.sys.Net.close_quiet(move form)
+        g.step(0)?
+        std.sys.Net.send(form, ":1}")?
+        for _ in 0..3 { g.step(0)? }
+        // Nothing is asked before all of it is here.
+        let b = std.bytes.Bytes.new()
+        std.sys.Net.send(form, "\n")?
+        for _ in 0..3 { g.step(0)? }
+        let asked = std.sys.Net.accept(desk)?
+        defer std.sys.Net.close_quiet(move asked)
+        std.sys.Net.set_nonblocking(asked, true)?
+        collect(asked, mut b)
+        assert b.to_str()? == "POST /login HTTP/1.1\r\nHost: accounts\r\nContent-Type: application/json\r\nX-Forwarded-For: 10.0.0.1\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"name\":1}\n"
+        std.sys.Net.send(asked, "HTTP/1.1 200 OK\r\n\r\nyes")?
+        std.sys.Net.shutdown_write(asked)?
+        for _ in 0..3 { g.step(0)? }
+        b.clear()
+        collect(form, mut b)
+        assert b.to_str()? == "HTTP/1.1 200 OK\r\n\r\nyes" && g.connections() == 0
+
+        let grant = rampage.Grant.issue(KEY, [3; 64], 77, 1, rampage.unix_now() + 60)
+        let hello = std.bytes.Bytes.new()
+        grant.encode(mut hello)
+        let first: Vec<u8> = [gateway.WITH_GRANT]
+        for i in 0..hello.len() { first.push(hello.byte(i)) }
+        let player = browse(g.port()?, "GET /ws$UPGRADE")?
+        defer std.sys.Net.close_quiet(move player)
+        let say = std.bytes.Bytes.new()
+        push_masked(mut say, 0x82, first)
+        std.sys.Net.send(player, say)?
+        play(mut server, fd, mut g, 10)?
+        assert server.players() == 1 && server.world.entities[0].character == 77
+    }
+}
+
+test "whoever doesn't say who they are is shown out" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live,
+    } {
+        let g = gateway.Gateway.open(local(), move gateway.Config { server: std.sys.SocketAddr.localhost(9), key: KEY }, [])?
+        defer g.close()
+        let b = std.bytes.Bytes.new()
+        for bad in ["", "\x01", "\x01short", "\x02short", "\x03\x0c\x00"] {
+            let say = std.bytes.Bytes.new()
+            push_masked(mut say, 0x82, bad)
+            let who = browse(g.port()?, "GET /ws$UPGRADE")?
+            defer std.sys.Net.close_quiet(move who)
+            std.sys.Net.send(who, say)?
+            for _ in 0..4 { g.step(0)? }
+            b.clear()
+            collect(who, mut b)
+            assert std.bytes.ends_with(b, b"\x88\x02\x03\xF0") && g.connections() == 0
+        }
+        // Pings don't buy more time.
+        let mute = browse(g.port()?, "GET /ws$UPGRADE")?
+        defer std.sys.Net.close_quiet(move mute)
+        for _ in 0..3 {
+            for _ in 0..3 { g.step(0)? }
+            std.sim.ClockCtrl.advance(4_000_000_000)
+            let ping = std.bytes.Bytes.new()
+            push_masked(mut ping, 0x89, b"?")
+            let _ = try { std.sys.Net.send(mute, ping)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        for _ in 0..3 { g.step(0)? }
+        assert g.connections() == 0
+        // Without an accounts service, the page hears so in a form that it can read.
+        let form = browse(g.port()?, "POST /signup HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")?
+        defer std.sys.Net.close_quiet(move form)
+        for _ in 0..4 { g.step(0)? }
+        b.clear()
+        collect(form, mut b)
+        assert std.bytes.starts_with(b, b"HTTP/1.1 503 ") && b.to_str()?.contains("\"code\":\"unavailable\"")
     }
 }
