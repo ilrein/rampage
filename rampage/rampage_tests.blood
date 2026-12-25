@@ -3,8 +3,19 @@ namespace rampage.tests
 @derive(Copy)
 priv struct Meadow {}
 
+priv const FAR_AWAY: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x0a00_0001 }, port: 7000 }
+
 /// The least a game can do: players start in the middle and walk 1 mm per unit of stick.
 impl rampage.Game for Meadow {
+    /// Characters 200, 300 and 400 are special; see "the door decides who enters".
+    fn admit(mut _g: Self, character: u64, _saved: Option<Vec<u8>>) -> rampage.Door {
+        match character {
+            200 => .Claim { bytes: [7, 0, 0, 0] }
+            300 => .Elsewhere { addr: FAR_AWAY }
+            400 => .Closed
+            _ => .Enter
+        }
+    }
     fn join(mut _g: Self, w: rampage.World, _character: u64, saved: Option<Vec<u8>>) -> rampage.Entity {
         let x = if saved is .Some(d) { std.bytes.load_u32_le(d, 0).to_i32() } else { w.size / 2 }
         rampage.Entity { kind: 1, hp: 100, x, y: w.size / 2 }
@@ -166,4 +177,18 @@ test "despawn keeps every other id findable" (seed: u64, mut t: std.Tape) {
         let .Some(at) = w.find(id) else { return assert false }
         assert w.entities[at].id == id
     }
+}
+
+test "a busy server slows down, but never by more than four times, and recovers" {
+    let normal: u64 = 50_000_000
+    let pace = rampage.Pace { normal_ns: normal }
+    // One slow tick is no reason to slow the world down.
+    assert pace.after(100_000_000) == normal
+    let step: u64 = 0
+    for _ in 0..60 { step = pace.after(90_000_000) }
+    assert step > 95_000_000 && step < 105_000_000
+    for _ in 0..60 { step = pace.after(900_000_000) }
+    assert step == normal * 4
+    for _ in 0..60 { step = pace.after(1_000_000) }
+    assert step == normal
 }
