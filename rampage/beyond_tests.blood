@@ -1,0 +1,192 @@
+/// Two servers side by side: what players see of each other across the border.
+namespace rampage.beyond_tests
+
+priv const TICK_NS: u64 = 50_000_000
+priv const KEY: [u8; 32] = [7; 32]
+priv const NOW_S: u64 = 1_800_000_000
+/// Two fields of 100 m that share 4 m: 98 m here is 2 m there.
+priv const SIZE: i32 = 100_000
+priv const STEP: i32 = 96_000
+
+@derive(Copy)
+struct Lane {}
+
+impl rampage.Game for Lane {
+    fn join(mut _g: Self, _w: rampage.World, character: u64, saved: Option<Vec<u8>>) -> rampage.Entity {
+        let x = if saved is .Some(d) { std.bytes.load_u32_le(d, 0).to_i32() } else if character == 1 { 90_000 } else { 80_000 }
+        rampage.Entity { kind: 1, hp: 9, x, y: 50_000 }
+    }
+    fn save(_g: Self, e: rampage.Entity) -> Vec<u8> { place(e.x) }
+    fn message(mut _g: Self, mut _w: rampage.World, _from: u32, _lane: u64, _bytes: [u8]) {}
+    fn tick(mut _g: Self, mut w: rampage.World) { for e in mut w.entities { e.x += e.input.dx.to_i32() * 2 } }
+}
+
+fn place(x: i32) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(x.to_u32())
+    d
+}
+
+struct Drawer { rows: Map<u64, (u64, Vec<u8>)> }
+
+fn Drawer.serve(mut db: Drawer, mut s: rampage.Server<Lane>, fd: std.os.Fd) needs { std.sys.Net } {
+    for w in std.mem.take(mut s.books.work) {
+        match w {
+            .Load { character } => {
+                if db.rows.lookup(character) is .Some((version, data)) { s.loaded(fd, character, version, .Some(data.clone())) }
+                else { s.loaded(fd, character, 0, .None) }
+            }
+            .Save { ticket, records } => {
+                for r in records { db.rows.insert(r.character, (r.version, r.data.clone())) }
+                s.saved(fd, ticket)
+            }
+        }
+    }
+}
+
+fn turn(mut s: rampage.Server<Lane>, mut db: Drawer, fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    s.receive(fd, now, NOW_S + now / 1_000_000_000)
+    db.serve(mut s, fd)
+    s.tick(fd, now)
+    db.serve(mut s, fd)
+}
+
+/// The end of a turn: hands over whoever reached the last 2 m, and shows the neighbour what is near the border.
+fn border(mut s: rampage.Server<Lane>, back: std.os.Fd, west: bool, player_door: std.sys.SocketAddr, back_door: std.sys.SocketAddr, now: u64) needs { std.sys.Net } {
+    let zone: u32 = if west { 2 } else { 1 }
+    let step = if west { -STEP } else { STEP }
+    let leaving: Vec<(u32, i32)> = []
+    for e in s.world.entities { if (if west { e.x >= 98_500 } else { e.x <= 1_500 }) { leaving.push((e.id, e.x + step)) } }
+    for (id, x) in leaving { assert s.redirect(id, rampage.Place { addr: player_door, number: zone }, place(x)) }
+    let strip = rampage.Strip { min_x: if west { 50_000 } else { 0 }, min_y: 0, max_x: if west { SIZE } else { 50_000 }, max_y: SIZE, dx: step, dy: 0 }
+    s.show_neighbour(back, back_door, zone, strip, now)
+    let b = std.bytes.Bytes.new()
+    for _ in 0..100 {
+        b.clear()
+        let more = try { let _ = std.sys.Net.recv_from(back, mut b, 2048)?; true } catch { std.sys.IoError { .. } => false }
+        if !more { return }
+        let _ = s.hear_neighbour(b, now)
+    }
+}
+
+fn open_socket() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+fn walker(addr: std.sys.SocketAddr, who: u64) -> rampage.Client needs { std.sys.Random } fails { std.os.Errno } {
+    let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)?
+    let random: [u8; 64] = [0; 64]
+    for i in 0..64u64 { random[i] = fresh[i] }
+    let grant = rampage.Grant.issue(KEY, random, who, rampage.Name.of(std.bytes.of_str("P$who")), 1, NOW_S + 60)
+    rampage.Client.new(addr, move grant, std.bytes.load_u64_le(fresh, 64))
+}
+
+test "whoever watches a player cross the border sees one person walk on, through packet loss" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live, std.tasks.Tasks.Deterministic,
+    } {
+        std.sim.TapeCtrl.seed(seed)
+        let fd1 = open_socket()?
+        defer std.sys.Net.close_quiet(move fd1)
+        let fd2 = open_socket()?
+        defer std.sys.Net.close_quiet(move fd2)
+        let back1 = open_socket()?
+        defer std.sys.Net.close_quiet(move back1)
+        let back2 = open_socket()?
+        defer std.sys.Net.close_quiet(move back2)
+        let sock_a = open_socket()?
+        defer std.sys.Net.close_quiet(move sock_a)
+        let sock_b = open_socket()?
+        defer std.sys.Net.close_quiet(move sock_b)
+        let at1 = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd1)?)
+        let at2 = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd2)?)
+        let door1 = std.sys.SocketAddr.localhost(std.sys.Net.local_port(back1)?)
+        let door2 = std.sys.SocketAddr.localhost(std.sys.Net.local_port(back2)?)
+        let config = rampage.Config { world_size: SIZE }
+        let one = rampage.Server.new(Lane {}, KEY, 1, config)?
+        let two = rampage.Server.new(Lane {}, KEY, 2, config)?
+        let db = Drawer { rows: Map.new() }
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 5, max_jitter_ns: 40_000_000 })
+        // 1 walks to and fro across the border, and 2 stands still and watches.
+        let a = walker(at1, 1)?
+        let b = walker(at1, 2)?
+        let crossings: u64 = 0
+        let east = true
+        let watched: Option<u32> = .None
+        let last_x: i32 = 0
+        for tick in 1u64..1500 {
+            std.sim.ClockCtrl.advance(TICK_NS)
+            let now = std.sim.ClockCtrl.peek_ns()
+            if a.me() is .Some(me) {
+                let x = if one.world.entities.any({ e => e.character == 1 }) { me.x } else { me.x + STEP }
+                if x > 108_000 { east = false }
+                if x < 88_000 { east = true }
+            }
+            a.update(sock_a, now, rampage.Input { dx: if east { 127 } else { -127 } })
+            b.update(sock_b, now, rampage.Input {})
+            if a.phase == .Over {
+                if a.follow(tick) is .Some(next) { a = move next; crossings += 1 } else { return assert false }
+            }
+            turn(mut one, mut db, fd1, now)
+            turn(mut two, mut db, fd2, now)
+            border(mut one, back1, true, at2, door2, now)
+            border(mut two, back2, false, at1, door1, now)
+            if tick < 100 { continue }
+            assert b.seen.len() == 2
+            for e in b.seen {
+                if e.id == b.entity { continue }
+                if watched is .Some(id) { assert e.id == id && e.x - last_x < 6_000 && last_x - e.x < 6_000 }
+                watched = .Some(e.id)
+                last_x = e.x
+            }
+        }
+        assert crossings >= 4
+
+        // The other server dies with 1 on it (or 1 falls silent here); either way nobody is shown who isn't there.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        for _ in 0..140 {
+            std.sim.ClockCtrl.advance(TICK_NS)
+            let now = std.sim.ClockCtrl.peek_ns()
+            b.update(sock_b, now, rampage.Input {})
+            turn(mut one, mut db, fd1, now)
+        }
+        for e in b.seen { assert one.world.find(e.id) is .Some(_) }
+    }
+}
+
+test "only a neighbour's own pictures count, and only for the server they are for" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live } {
+        let from = open_socket()?
+        defer std.sys.Net.close_quiet(move from)
+        let to = open_socket()?
+        defer std.sys.Net.close_quiet(move to)
+        let door = std.sys.SocketAddr.localhost(std.sys.Net.local_port(to)?)
+        let one = rampage.Server.new(Lane {}, KEY, 1, rampage.Config { world_size: SIZE })?
+        let two = rampage.Server.new(Lane {}, KEY, 2, rampage.Config { world_size: SIZE })?
+        let three = rampage.Server.new(Lane {}, KEY, 3, rampage.Config { world_size: SIZE })?
+        let stranger = rampage.Server.new(Lane {}, [8; 32], 2, rampage.Config { world_size: SIZE })?
+        let _ = one.world.spawn(rampage.Entity { kind: 5, x: 99_000 })
+        let strip = rampage.Strip { min_x: 90_000, min_y: 0, max_x: SIZE, max_y: SIZE, dx: -STEP, dy: 0 }
+        let d = std.bytes.Bytes.new()
+        one.show_neighbour(from, door, 2, strip, 100)
+        let _ = std.sys.Net.recv_from(to, mut d, 2048)?
+        assert !stranger.hear_neighbour(d, 0) && !three.hear_neighbour(d, 0) && !one.hear_neighbour(d, 0)
+        assert two.hear_neighbour(d, 0) && two.beyond.there.entities.len() == 1 && two.beyond.there.entities[0].x == 3_000
+        // The game's own world knows nothing of it.
+        assert two.world.entities.len() == 0
+        for i in 0..d.len() {
+            let bad = d.clone()
+            bad.set(i, bad.byte(i) ^ 1)
+            assert !two.hear_neighbour(bad, 0) && !two.hear_neighbour(d.view_of()[..i], 0)
+        }
+        // Once a newer picture came, the old one is out of date.
+        d.clear()
+        let old = d.clone()
+        one.show_neighbour(from, door, 2, strip, 99)
+        let _ = std.sys.Net.recv_from(to, mut old, 2048)?
+        assert !two.hear_neighbour(old, 0)
+    }
+}

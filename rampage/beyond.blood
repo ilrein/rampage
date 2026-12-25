@@ -1,0 +1,191 @@
+/// What stands just across the border, on another server. Neighbours tell each other every tick who is near
+/// the side they share, and each shows that to its own players. It is only a picture: the game's rules
+/// never see it, so nobody can hurt, rob or copy what another server owns.
+///
+/// Pictures may get lost, because the next one follows at once.
+namespace rampage
+
+priv const PICTURE_TAG: u8 = 66
+priv const PICTURE_HEAD: u64 = 17
+/// The largest entry: a name and a tag of 20 letters each.
+priv const LARGEST: u64 = 25 + 2 * (1 + MAX_NAME)
+priv const HAS_LABEL: u8 = 1
+/// Every how many ticks someone's name goes along.
+priv const LABEL_EVERY: u32 = 10
+/// Whoever isn't in the picture for this long is gone.
+priv const FADE_NS: u64 = 500_000_000
+/// How long we keep showing someone who just left us, until their new server shows them.
+priv const FAREWELL_NS: u64 = 3_000_000_000
+
+/// The part of this world that a neighbour wants to see, and what to add to turn our positions into theirs.
+@derive(Copy)
+pub struct Strip { min_x: i32, min_y: i32, max_x: i32, max_y: i32, dx: i32, dy: i32 }
+
+@derive(Copy)
+priv struct Ghost {
+    /// Their server's number and the id they have there. 0 until we heard from it.
+    origin: u64,
+    character: u64,
+    until_ns: u64,
+}
+
+pub struct Beyond {
+    /// Everyone across the border, at positions that may lie outside our own world.
+    there: World,
+    priv key: std.crypto.SipKey,
+    priv ghosts: Map<u32, Ghost>,
+    priv by_origin: Map<u64, u32>,
+    priv by_character: Map<u64, u32>,
+    /// The newest picture from each server, by that server's clock.
+    priv stamps: Map<u32, u64>,
+}
+
+/// The servers of one world share `key`, the one for tickets. Pictures are signed with one made from it.
+pub fn Beyond.new(key: [u8; 32], size: i32, cell: i32) -> Beyond {
+    let b = std.bytes.Bytes.new()
+    b.push_str("rampage beyond ")
+    b.push_bytes(key)
+    let hash = std.crypto.sha256(b)
+    let own: [u8; 16] = [0; 16]
+    for i in 0..16u64 { own[i] = hash[i] }
+    Beyond {
+        there: World.unbounded(size, cell), key: std.crypto.SipKey.from_bytes(own), ghosts: Map.new(), by_origin: Map.new(),
+        by_character: Map.new(), stamps: Map.new(),
+    }
+}
+
+/// Takes in one entry of a picture. `id` is a fresh one, for someone new; answers whether it was used.
+priv fn Beyond.show(mut b: Beyond, origin: u64, e: Entity, label: Option<Label>, until_ns: u64, id: u32) -> bool {
+    // Whoever just left us is already here, by their character.
+    let known = b.by_origin.lookup(origin) ?? (if e.character == 0 { 0 } else { b.by_character.lookup(e.character) ?? 0 })
+    let mine = if known == 0 { id } else { known }
+    if known == 0 { b.there.spawn_as(id, e) }
+    if b.there.find(mine) is .Some(at) { b.there.entities[at] = Entity { id: mine, ..e } }
+    if label is .Some(l) { b.there.set_label(mine, l) }
+    if b.ghosts.lookup(mine) is .Some(g) { if g.origin != origin { let _ = b.by_origin.remove(g.origin) } }
+    b.ghosts.insert(mine, Ghost { origin, character: e.character, until_ns })
+    b.by_origin.insert(origin, mine)
+    if e.character != 0 { b.by_character.insert(e.character, mine) }
+    known == 0
+}
+
+/// Keeps showing `e`, who has just left for another server, under the same id.
+pub fn Beyond.wave(mut b: Beyond, e: Entity, label: Label, now_ns: u64) {
+    b.forget(e.id)
+    b.there.spawn_as(e.id, e)
+    b.there.set_label(e.id, label)
+    b.ghosts.insert(e.id, Ghost { origin: 0, character: e.character, until_ns: now_ns + FAREWELL_NS })
+    b.by_character.insert(e.character, e.id)
+}
+
+/// `character` plays here from now on. Answers the id under which our players already see them, if they do.
+pub fn Beyond.welcome(mut b: Beyond, character: u64) -> Option<u32> {
+    let .Some(id) = b.by_character.lookup(character) else { return .None }
+    b.forget(id)
+    .Some(id)
+}
+
+priv fn Beyond.forget(mut b: Beyond, id: u32) {
+    let .Some(g) = b.ghosts.remove(id) else { return }
+    if b.by_origin.lookup(g.origin) == .Some(id) { let _ = b.by_origin.remove(g.origin) }
+    if b.by_character.lookup(g.character) == .Some(id) { let _ = b.by_character.remove(g.character) }
+    b.there.despawn(id)
+}
+
+/// Those who left us and haven't been seen elsewhere yet.
+priv fn Beyond.on_the_way(b: Beyond) -> Vec<Entity> {
+    let all: Vec<Entity> = []
+    b.ghosts.for_each { id, g =>
+        if g.origin == 0 { if b.there.find(id) is .Some(at) { all.push(b.there.entities[at]) } }
+    }
+    all
+}
+
+/// Lets go of whoever nobody has shown for a while, and makes the rest findable.
+pub fn Beyond.refresh(mut b: Beyond, now_ns: u64) {
+    let gone: Vec<u32> = []
+    b.ghosts.for_each { id, g => if now_ns > g.until_ns { gone.push(id) } }
+    for id in gone { b.forget(id) }
+    b.there.reindex()
+}
+
+/// Shows server `zone`, whose neighbour port is at `to`, everyone in `strip`. Call it once a tick. `stamp` must
+/// rise with every call, across restarts too: use the wall clock.
+pub fn Server.show_neighbour<G>(mut s: Server<G>, fd: std.os.Fd, to: std.sys.SocketAddr, zone: u32, strip: Strip, stamp: u64) needs { std.sys.Net } {
+    s.msg.clear()
+    for e in s.world.entities { s.draw(fd, to, zone, strip, stamp, e, s.world.label(e.id)) }
+    // Whoever is on their way over there stays in the picture until they are.
+    for e in s.beyond.on_the_way() { s.draw(fd, to, zone, strip, stamp, e, s.beyond.there.label(e.id)) }
+    if s.msg.len() > 0 { s.post_picture(fd, to) }
+}
+
+/// Adds one entity to the picture in `msg`, if it's in the strip.
+priv fn Server.draw<G>(
+    mut s: Server<G>, fd: std.os.Fd, to: std.sys.SocketAddr, zone: u32, strip: Strip, stamp: u64, e: Entity, label: Label,
+) needs { std.sys.Net } {
+    if e.x < strip.min_x || e.x > strip.max_x || e.y < strip.min_y || e.y > strip.max_y { return }
+    if s.msg.len() == 0 {
+        s.msg.push_byte(PICTURE_TAG)
+        s.msg.push_u32_le(s.number)
+        s.msg.push_u32_le(zone)
+        s.msg.push_u64_le(stamp)
+    }
+    s.msg.push_u32_le(e.id)
+    s.msg.push_u64_le(e.character)
+    s.msg.push_u16_le(e.kind)
+    s.msg.push_u16_le(e.hp)
+    s.msg.push_u32_le((e.x + strip.dx).to_u32())
+    s.msg.push_u32_le((e.y + strip.dy).to_u32())
+    if !label.name.is_empty() && e.id.wrapping_add(s.world.tick) % LABEL_EVERY == 0 {
+        s.msg.push_byte(HAS_LABEL)
+        label.name.push(mut s.msg)
+        label.tag.push(mut s.msg)
+    } else {
+        s.msg.push_byte(0)
+    }
+    if s.msg.len() + LARGEST + 8 > MAX_DATAGRAM { s.post_picture(fd, to) }
+}
+
+priv fn Server.post_picture<G>(mut s: Server<G>, fd: std.os.Fd, to: std.sys.SocketAddr) needs { std.sys.Net } {
+    s.msg.push_u64_le(s.beyond.key.hash24(s.msg))
+    let sent: Option<u64> = try { .Some(std.sys.Net.send_to(fd, to, s.msg)?) } catch { std.sys.IoError { .. } => .None }
+    if sent is .None { s.stats.send_errors += 1 }
+    s.msg.clear()
+}
+
+/// Takes in a datagram that arrived on our neighbour port. Answers whether it was a genuine picture for us.
+pub fn Server.hear_neighbour<G>(mut s: Server<G>, d: [u8], now_ns: u64) -> bool {
+    if d.len() < PICTURE_HEAD + 8 || d[0] != PICTURE_TAG { return false }
+    let end = d.len() - 8
+    if std.bytes.load_u64_le(d, end) != s.beyond.key.hash24(d[..end]) { return false }
+    let from = std.bytes.load_u32_le(d, 1)
+    if std.bytes.load_u32_le(d, 5) != s.number || from == s.number { return false }
+    // One picture may take several datagrams, which share a stamp. Older ones are late, or copies.
+    let stamp = std.bytes.load_u64_le(d, 9)
+    if stamp < (s.beyond.stamps.lookup(from) ?? 0) { return false }
+    s.beyond.stamps.insert(from, stamp)
+    let at = PICTURE_HEAD
+    while at + 25 <= end {
+        let origin = (from.to_u64() << 32) | std.bytes.load_u32_le(d, at).to_u64()
+        let e = Entity {
+            character: std.bytes.load_u64_le(d, at + 4),
+            kind: std.bytes.load_u16_le(d, at + 12),
+            hp: std.bytes.load_u16_le(d, at + 14),
+            x: std.bytes.load_i32_le(d, at + 16),
+            y: std.bytes.load_i32_le(d, at + 20),
+        }
+        let label: Option<Label> = .None
+        let next = at + 25
+        if d[at + 24] == HAS_LABEL {
+            let .Some((name, tag_at)) = Name.read(d[..end], next) else { return false }
+            let .Some((tag, after)) = Name.read(d[..end], tag_at) else { return false }
+            label = .Some(Label { name, tag })
+            next = after
+        }
+        at = next
+        // They are here already, and this was sent before they left there.
+        if e.character != 0 && s.beyond.by_character.lookup(e.character) is .None && s.playing(e.character) is .Some(_) { continue }
+        if s.beyond.show(origin, e, label, now_ns + FADE_NS, s.world.next_id) { s.world.next_id += 1 }
+    }
+    true
+}

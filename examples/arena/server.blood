@@ -80,8 +80,9 @@ priv fn serve()
     let front = social.Front.new(hall, key, field)
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move signals) ?? () }
+    let config = rampage.Config { world_size: metres * 1000 }
     let server = rampage.Server.new(
-        arena.Arena.new(std.sys.Clock.now()), key, field, rampage.Config { world_size: metres * 1000 },
+        arena.Arena.new(std.sys.Clock.now()), key, field, config,
     )?
     if !alone { server.game.row.push(arena.Row.new(move places, cluster.Zone.new(field)?, key)) }
     server.game.populate(mut server.world, number(1, 1000))
@@ -101,9 +102,8 @@ priv fn serve()
                 clock.turn(mut server, fd, saver)?
                 if !alone {
                     let now = std.sys.Clock.now()
-                    let players = server.players().to_u32()
-                    server.game.row[0].gossip(back, now, std.sys.Clock.wall().ns.to_u64(), players, CAPACITY)
                     arena.hand_over(mut server)
+                    arena.gossip(mut server, back, now, std.sys.Clock.wall().ns.to_u64(), config.view, CAPACITY)
                 }
                 let typed = std.mem.take(mut server.game.orders)
                 front.turn(mut server, line, std.sys.Clock.now(), rampage.unix_now(), move typed)

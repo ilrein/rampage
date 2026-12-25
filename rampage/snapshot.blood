@@ -45,6 +45,8 @@ priv struct Claim { rank: i64, at: u64, bytes: u64 }
 pub struct Scratch {
     priv claims: Vec<Claim> = [],
     near: Vec<Near> = [],
+    /// Those near us on the other side of a border.
+    far: Vec<Near> = [],
     wanted: Vec<Candidate> = [],
     /// The packet on its way out, sealed.
     tx: std.bytes.Bytes,

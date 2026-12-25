@@ -1,5 +1,6 @@
 /// Fake players for load tests: `blood run --release arena.bots.main -- [BOTS] [SECONDS] [PORT]`.
-/// They join a server on this machine, run about and attack.
+/// They join a server on this machine, run about and attack. With RAMPAGE_ROW set, as for the servers, they take
+/// long walks and cross from field to field.
 namespace arena.bots
 
 
@@ -23,14 +24,26 @@ priv fn play() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, 
         bots.push(arena.guest(server, key, FIRST_BOT + i)?)
     }
     let heard: u64 = 0
+    let crossings: u64 = 0
+    let walking = std.sys.Env.var("RAMPAGE_ROW") is .Some(_)
+    let headings = Vec.filled<rampage.Input>(count, rampage.Input {})
     let end = std.sys.Clock.now() + seconds * 1_000_000_000
     while std.sys.Clock.now() < end {
         let now = std.sys.Clock.now()
         for i in 0..count {
-            let input = rampage.Input {
-                dx: (dice.roll(255).to_i32() - 127).to_i8(),
-                dy: (dice.roll(255).to_i32() - 127).to_i8(),
-                buttons: dice.roll(2).to_u8(),
+            if !walking || dice.roll(100) == 0 || headings[i] == (rampage.Input {}) {
+                headings[i] = rampage.Input {
+                    dx: (dice.roll(255).to_i32() - 127).to_i8(),
+                    dy: (dice.roll(255).to_i32() - 127).to_i8(),
+                    buttons: dice.roll(2).to_u8(),
+                }
+            }
+            let input = headings[i]
+            if bots[i].phase == .Over {
+                if bots[i].follow(dice.roll(1 << 62)) is .Some(next) {
+                    crossings += 1
+                    bots[i] = move next
+                }
             }
             // Now and then, someone says something.
             if dice.roll(200) == 0 && bots[i].phase == .Playing { let _ = bots[i].mail.queue(rampage.LANE_CHAT, HELLO) }
@@ -47,6 +60,7 @@ priv fn play() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, 
         bots[i].leave(fds[i])
     }
     std.sys.Stdio.eprintln("bots: $playing of $count playing after $seconds s, $snapshots snapshots and $heard lines of chat received")
+    if walking { std.sys.Stdio.eprintln("bots: $crossings crossings from one server to another") }
 }
 
 pub fn main() -> u8 {

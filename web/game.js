@@ -170,12 +170,27 @@ function askNames(now) {
 
 function onSnapshot(snap) {
   if (crossing) {
+    const before = trail.newest()?.seen ?? [], from = shift();
     crossing = 0;
     field = nextField;
     me = null;
     trail.clear();
     walker.clear();
-    for (const map of [labels, flashes, facing, sayings, sentAt]) map.clear();
+    sentAt.clear();
+    // The same people have other ids here, so we go by where they stand.
+    const move = (from - shift()) * 1000;
+    const ids = new Map();
+    for (const e of snap.seen) {
+      const far = (was) => Math.hypot(was.x + move - e.x, was.y - e.y);
+      const was = before.filter((o) => o.kind === e.kind && far(o) < 1500).sort((a, b) => far(a) - far(b))[0];
+      if (was) ids.set(e.id, was.id);
+    }
+    for (const map of [labels, flashes, facing, sayings]) {
+      const old = new Map(map);
+      map.clear();
+      for (const [id, was] of ids) if (old.has(was)) map.set(id, old.get(was));
+    }
+    for (const l of labels.values()) l.at = -Infinity; // a guess, so ask
   }
   side = session.size / 1000;
   const mine = snap.seen.find((e) => e.id === session.entity);
@@ -354,6 +369,7 @@ canvas.addEventListener("pointerdown", (e) => {
     .filter((p) => p.kind === PLAYER && p.id !== session.entity && far(p) < 1500)
     .sort((a, b) => far(a) - far(b))[0];
   if (!hit) return;
+  if (abroad(hit)) return toast(`${nameOf(hit.id)} is on the other server. Cross the light to trade`);
   if (Math.hypot(hit.x - eye.x, hit.y - eye.y) > ARMS_LENGTH * 1000) return toast(`Walk up to ${nameOf(hit.id)} to trade`);
   send(encodeAsk(hit.id));
   toast(`You asked ${nameOf(hit.id)} to trade`);
@@ -499,6 +515,9 @@ function grain(x, y, salt) {
 
 /** How far east of the first field this one starts. Fields overlap, so that the way across is seamless. */
 const shift = () => fields > 1 ? (field - 1) * (side - OVERLAP) : 0;
+
+/** Whether `e` stands on another server's side of the light. */
+const abroad = (e) => (field < fields && e.x > (side - 1) * 1000) || (field > 1 && e.x < 1000);
 
 /** The border between two servers: a band of light. */
 function drawBorders(x0, now) {

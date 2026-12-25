@@ -5,8 +5,8 @@ An experimental server framework for massively multiplayer online role-playing g
 
 ![Two browsers side by side. Ada plays on server 1 and Bram on server 2, a few metres apart. They whisper and share a guild chat.](docs/two-servers.png)
 
-*One world on two servers. Ada and Bram play on different game servers, and can still whisper, share a guild
-and walk over to each other through the blue light.*
+*One world on two servers. Ada and Bram play on different game servers. They see each other, whisper, share
+a guild, and can walk over through the blue light.*
 
 You write the rules of the game. Rampage runs the world at a fixed tick, logs players in, encrypts
 their traffic, sends each of them only what is near them, delivers chat, and saves their characters.
@@ -67,7 +67,9 @@ RAMPAGE_FIELD=2 blood run --release arena.server.main -- 0 60 120
 blood run --release gateway.main
 ```
 
-Walk east until you meet the blue light: behind it, the other server runs the world. In the chat, type:
+Walk east until you meet the blue light: behind it, the other server runs the world. For company, run
+`blood run --release arena.bots.main -- 100 60` with the same settings: 100 bots that wander across for a minute.
+In the chat, type:
 
 | | |
 |---|---|
@@ -158,6 +160,9 @@ blood run --release zones.walker.main
   their screen, whatever their delay.
 - **More than one server.** A world can be split into zones, each run by its own process. A player's last save is
   stored before the next server lets them in, so a character is never in two places.
+- **No walls between servers.** Neighbouring servers show each other who is near the border, every tick, so players see
+  across it. Someone who walks over keeps walking on everyone's screen. What you see over there is only a picture: a
+  game's rules can't touch what another server owns.
 - **Friends across servers.** One small server, the hall, knows who is online where and keeps the guilds. The game
   servers log in to it like players do, so those lines are encrypted and guaranteed too. A message for someone who is
   just walking from one server to the next waits until they arrive. If the hall goes down, the game goes on without
@@ -169,7 +174,8 @@ blood run --release zones.walker.main
 
 The tests run the real server and real clients on Blood's simulated network and clock, dropping up to one
 packet in three and delaying the rest by up to 120 ms. In one of them, two players keep crossing between two servers while
-they whisper, and every line has to arrive exactly once. Two more try every order in which saves, crashes and
+they whisper, and every line has to arrive exactly once. In another, someone watches a player cross to and fro, and must
+never see them vanish, double or jump. Two more try every order in which saves, crashes and
 handoffs of a character can happen in a small model of two zones, and play long random games of trades, handoffs and
 crashes, checking after every step that no coin was copied or lost.
 
@@ -197,13 +203,17 @@ and chat on. 100% means one full core.
 | 3,000 | 100 m × 100 m | 298% | 175 kbit/s | 20 |
 | 4,000 | 60 m × 60 m | 293% | 110 kbit/s | 10, in slow motion |
 
-These are single 8-second runs over loopback, not the internet. The bots compete with the
+On two fields of 100 m side by side, with a server each, 1,500 bots wandered back and forth, and both servers kept
+their 20 ticks a second. All of that ran on the same machine.
+
+The table shows single 8-second runs over loopback, not the internet. The bots compete with the
 server for the same cores. In three runs of the last row, between none and 6%
 of them weren't in the game at the end.
 
 ## What's next
 
-- **Seeing across the border.** Today you see the players on the other server only once you're there.
+- **Reaching across the border.** You see people on the other side, but you can't fight or trade with them, or hear
+  them talk, until you cross.
 - **More that spans servers:** parties, friend lists, auctions.
 - **Interest by importance:** update a party member or a target more often than a passer-by.
 - **Bigger tests**, over the real internet and with bots on other machines.

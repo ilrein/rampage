@@ -73,7 +73,8 @@ canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
 #trouble:empty { display: none; }
 
 #chat { position: fixed; left: max(20px, env(safe-area-inset-left)); bottom: max(20px, env(safe-area-inset-bottom)); width: 340px; }
-#log { max-height: 190px; margin: 0 0 8px; padding: 0 4px; overflow: hidden; list-style: none; text-shadow: 0 1px 3px #000c; }
+#log { max-height: 190px; margin: 0 0 8px; padding: 6px 12px; border-radius: 8px; background: var(--shade); overflow: hidden; list-style: none; text-shadow: 0 1px 3px #000c; }
+#log:empty { display: none; }
 #log li { overflow-wrap: anywhere; }
 #log b { color: #7cc8e6; }
 #log b.you { color: var(--you); }

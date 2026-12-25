@@ -9,6 +9,8 @@ priv const INSIDE: i32 = 2_500
 /// A server that says nothing for this long counts as down.
 priv const SILENCE_NS: u64 = 3_000_000_000
 priv const BEAT_NS: u64 = 1_000_000_000
+/// Two fields overlap by this much: `size - DOORSTEP` here is `INSIDE` there.
+priv const OVERLAP: i32 = DOORSTEP + INSIDE
 
 /// Where this server is in the row.
 pub struct Row {
@@ -34,17 +36,34 @@ pub fn Row.new(move places: Vec<std.sys.SocketAddr>, zone: cluster.Zone, key: [u
 /// Where the servers talk to each other: a hundred ports above where players connect.
 pub fn back_door(place: std.sys.SocketAddr) -> std.sys.SocketAddr { place.with_port(place.port() + 100) }
 
-/// Tells the other servers that we are here, once a second, and hears which of them are. `fd` is bound to
-/// our back door.
-pub fn Row.gossip(mut r: Row, fd: std.os.Fd, now_ns: u64, wall_ns: u64, players: u32, capacity: u32) needs { std.sys.Net } {
-    r.now_ns = now_ns
+/// Shows the servers next door who is near the sides we share, and hears what they show us. Once a second,
+/// tells all others that we are here. `fd` is bound to our back door. Call it after each tick.
+pub fn gossip(mut s: rampage.Server<Arena>, fd: std.os.Fd, now_ns: u64, wall_ns: u64, view: i32, capacity: u32) needs { std.sys.Net } {
+    let me = s.game.row[0].zone.id
+    let size = s.world.size
+    let wide = view + OVERLAP
+    let step = size - OVERLAP
+    for (zone, strip) in [
+        (me - 1, rampage.Strip { min_x: 0, min_y: 0, max_x: wide, max_y: size, dx: step, dy: 0 }),
+        (me + 1, rampage.Strip { min_x: size - wide, min_y: 0, max_x: size, max_y: size, dx: -step, dy: 0 }),
+    ] {
+        if zone == 0 || zone.to_u64() > s.game.row[0].places.len() { continue }
+        s.show_neighbour(fd, back_door(s.game.row[0].places[zone.to_u64() - 1]), zone, strip, wall_ns)
+    }
+    let players = s.players().to_u32()
     let b = std.bytes.Bytes.new()
-    for _ in 0..100 {
+    for _ in 0..2000 {
         b.clear()
         let more = try { let _ = std.sys.Net.recv_from(fd, mut b, 2048)?; true } catch { std.sys.IoError { .. } => false }
         if !more { break }
-        let _ = r.directory.hear(b, now_ns)
+        if !s.hear_neighbour(b, now_ns) { let _ = s.game.row[0].directory.hear(b, now_ns) }
     }
+    s.game.row[0].announce(fd, now_ns, wall_ns, players, capacity)
+}
+
+priv fn Row.announce(mut r: Row, fd: std.os.Fd, now_ns: u64, wall_ns: u64, players: u32, capacity: u32) needs { std.sys.Net } {
+    r.now_ns = now_ns
+    let b = std.bytes.Bytes.new()
     if now_ns < r.beat_ns { return }
     r.beat_ns = now_ns + BEAT_NS
     let me = r.zone.id.to_u64() - 1

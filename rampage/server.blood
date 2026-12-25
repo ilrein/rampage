@@ -113,6 +113,8 @@ pub struct Stats {
 pub struct Server<G> {
     game: G,
     world: World,
+    /// What our players see of the servers next door.
+    beyond: Beyond,
     stats: Stats,
     /// What to load and save. `Server.run` carries it out; a caller of `tick` does so itself.
     books: Books,
@@ -130,6 +132,8 @@ pub struct Server<G> {
     priv pace: u16,
     /// The time of day when `receive` last ran.
     priv unix_s: u64,
+    /// When `tick` last ran.
+    priv now_ns: u64,
     priv announced: u16,
     /// Session id to index in `sessions`. We picked the ids at random, so nobody can aim for collisions.
     priv by_id: Map<u64, u64>,
@@ -145,6 +149,7 @@ pub fn Server.new<G>(move game: G, key: [u8; 32], number: u32, config: Config) -
     Server<G> {
         game: move game,
         world: World.new(config.world_size, std.num.max(config.view / 2, 1)),
+        beyond: Beyond.new(key, config.world_size, std.num.max(config.view / 2, 1)),
         stats: Stats {},
         books: Books.new(),
         config,
@@ -157,6 +162,7 @@ pub fn Server.new<G>(move game: G, key: [u8; 32], number: u32, config: Config) -
         departing: [],
         pace: config.tick_hz,
         unix_s: 0,
+        now_ns: 0,
         announced: config.tick_hz,
         by_id: Map.new(),
         by_entity: Map.new(),
@@ -191,7 +197,8 @@ priv fn Server.take_waiting<G>(mut s: Server<G>, i: u64) -> Option<Waiting> {
     try { .Some(s.waiting.swap_remove(i)?) } catch { NotFound => .None }
 }
 
-priv fn Server.playing<G>(s: Server<G>, character: u64) -> Option<u64> {
+/// Which session plays `character`, if any.
+pub fn Server.playing<G>(s: Server<G>, character: u64) -> Option<u64> {
     s.sessions.find_index { p => p.character == character }
 }
 
@@ -359,7 +366,8 @@ priv fn Server.introduce<G>(mut s: Server<G>, fd: std.os.Fd, i: u64) needs { std
     s.msg.push_byte(MSG_NAMES)
     for k in 0..(s.plain.len() - 1) / 4 {
         let id = std.bytes.load_u32_le(s.plain, 1 + k * 4)
-        let label = s.world.label(id)
+        let ours = s.world.label(id)
+        let label = if ours.name.is_empty() { s.beyond.there.label(id) } else { ours }
         if label.name.is_empty() { continue }
         // The rest doesn't fit. They'll ask again.
         if s.msg.len() > MAX_PAYLOAD - 4 - 2 * (1 + MAX_NAME) { break }
@@ -413,7 +421,10 @@ pub fn Server.redirect<G: Game>(mut s: Server<G>, entity: u32, to: Place, move d
     let .Some(i) = s.by_entity.lookup(entity) else { return false }
     // What the game has told them since the last tick still goes with them.
     for m in s.world.mail { if m.to == entity { let _ = s.sessions[i].mail.queue(m.lane, m.bytes) } }
+    let e = s.world.entities[s.world.find(entity) ?? return false]
+    let label = s.world.label(entity)
     let .Some(session) = s.take_session(i) else { return false }
+    s.beyond.wave(e, label, s.now_ns)
     s.books.leave(session.character, move data)
     s.departing.push(Departing { session: move session, to })
     true
@@ -501,7 +512,9 @@ priv fn Server.enter<G: Game>(mut s: Server<G>, fd: std.os.Fd, w: u64, saved: Op
     let .Some(who) = s.take_waiting(w) else { return }
     let character = who.session.character
     let e = s.game.join(s.world, character, saved)
-    let entity = s.world.spawn(Entity { character, input: Input {}, ..e })
+    let person = Entity { character, input: Input {}, ..e }
+    // Those who watched them cross the border go on seeing the same person.
+    let entity = if s.beyond.welcome(character) is .Some(id) { s.world.spawn_as(id, person); id } else { s.world.spawn(person) }
     s.world.name(entity, who.session.name)
     let i = s.sessions.len()
     s.by_id.insert(who.session.id, i)
@@ -547,6 +560,7 @@ priv fn Server.note_trades<G: Game>(mut s: Server<G>) {
 /// Runs one tick: drop silent players, apply the game's rules, send everyone what they can see and
 /// what the game told them. Packets are built and sent on every core; the game always runs on one.
 pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    s.now_ns = now_ns
     s.world.tick = s.world.tick.wrapping_add(1)
     // Tick 0 means "none" on the wire.
     if s.world.tick == 0 { s.world.tick = 1 }
@@ -563,6 +577,7 @@ pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs 
     s.game.tick(mut s.world)
     s.note_trades()
     s.world.reindex()
+    s.beyond.refresh(now_ns)
     for m in std.mem.take(mut s.world.mail) {
         let .Some(p) = s.by_entity.lookup(m.to) else { continue }
         // A player who lets this much pile up can't be kept up to date.
@@ -573,6 +588,7 @@ pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs 
     s.see_off(fd, now_ns)
 
     let world: view World = s.world
+    let there: view World = s.beyond.there
     let view_mm = s.config.view
     let pace = s.pace
     let mail_packets = s.config.mail_packets
@@ -587,7 +603,7 @@ pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs 
                 encode_welcome(p.entity, pace, world.size, mut msg)
                 p.post(fd, msg, mut scratch.tx)
             }
-            p.send_snapshot(world, view_mm, fd, mut scratch, mut msg)
+            p.send_snapshot(world, there, view_mm, fd, mut scratch, mut msg)
             for _ in 0..mail_packets {
                 msg.clear()
                 msg.push_byte(MSG_MAIL)
@@ -629,15 +645,21 @@ pub fn Server.shut_down<G: Game>(mut s: Server<G>, fd: std.os.Fd) needs { std.sy
     while s.sessions.len() > 0 { s.end(fd, s.sessions.len() - 1, .TryAgainLater) }
 }
 
-priv fn Session.send_snapshot(mut p: Session, w: World, view_mm: i32, fd: std.os.Fd, mut s: Scratch, mut msg: std.bytes.Bytes) needs { std.sys.Net } {
+priv fn Session.send_snapshot(mut p: Session, w: World, there: World, view_mm: i32, fd: std.os.Fd, mut s: Scratch, mut msg: std.bytes.Bytes) needs { std.sys.Net } {
     let .Some(me) = w.find(p.entity) else { return }
     let eye = w.entities[me]
     w.near(eye.x, eye.y, view_mm, mut s.near)
+    // Those next door count on from our own.
+    let ours = w.entities.len()
+    if there.entities.len() > 0 {
+        there.near(eye.x, eye.y, view_mm, mut s.far)
+        for n in s.far { s.near.push(Near { at: ours + n.at, dist2: n.dist2 }) }
+    }
     keep_nearest(mut s.near, me, view_mm, MAX_VISIBLE)
     let half = view_mm.to_i64() / 2
     s.wanted.clear()
     for n in s.near {
-        let e = w.entities[n.at]
+        let e = if n.at < ours { w.entities[n.at] } else { there.entities[n.at - ours] }
         s.wanted.push(Candidate {
             now: Seen { id: e.id, kind: e.kind, hp: e.hp, x: e.x, y: e.y },
             rank: if n.at == me { -1 } else { n.dist2 },

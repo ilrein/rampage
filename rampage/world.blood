@@ -59,6 +59,8 @@ pub struct World {
     priv next_id: u32,
     priv cell: i32,
     priv side: u64,
+    /// Whether positions may lie outside `0..=size`.
+    priv open: bool,
     /// `items[starts[c]..starts[c + 1]]` are the indices of the entities in cell `c`.
     priv starts: Vec<u64>,
     priv items: Vec<u64>,
@@ -71,19 +73,32 @@ pub fn World.new(size: i32, want_cell: i32) -> World requires size > 0 && want_c
     let cell = std.num.max(want_cell, size / 256 + 1)
     let side = (size / cell).to_u64() + 1
     World {
-        entities: [], size, tick: 0, mail: [], trails: [], names: Map.new(), trades: [], slots: Map.new(), next_id: 1, cell, side,
+        entities: [], size, tick: 0, mail: [], trails: [], names: Map.new(), trades: [], slots: Map.new(), next_id: 1, cell, side, open: false,
         starts: Vec.filled<u64>(side * side + 1, 0), items: [], homes: [],
     }
+}
+
+/// A world whose entities may stand outside it. The grid still covers only the inside, so `near` is slower
+/// out there.
+pub fn World.unbounded(size: i32, want_cell: i32) -> World requires size > 0 && want_cell > 0 {
+    let w = World.new(size, want_cell)
+    w.open = true
+    w
 }
 
 /// Adds `e` under a fresh id. `near` finds it after the next `reindex`.
 pub fn World.spawn(mut w: World, e: Entity) -> u32 {
     let id = w.next_id
     w.next_id += 1
+    w.spawn_as(id, e)
+    id
+}
+
+/// Adds `e` under an id that nobody here has.
+pub fn World.spawn_as(mut w: World, id: u32, e: Entity) {
     w.slots.insert(id, w.entities.len())
     w.entities.push(Entity { id, ..e })
     w.trails.push(Trail { spots: [Spot {}; 16], born: w.tick })
-    id
 }
 
 /// Gives entity `id` a name, which clients can ask for. Players already have theirs.
@@ -94,6 +109,8 @@ pub fn World.tag(mut w: World, id: u32, tag: Name) { w.names.insert(id, Label { 
 
 /// What `id` is called; empty if it has no name.
 pub fn World.name_of(w: World, id: u32) -> Name { w.label(id).name }
+
+pub fn World.set_label(mut w: World, id: u32, label: Label) { w.names.insert(id, label) }
 
 pub fn World.label(w: World, id: u32) -> Label { w.names.lookup(id) ?? Label {} }
 
@@ -150,8 +167,10 @@ pub fn World.reindex(mut w: World) {
     for i in 0..n {
         let x = std.num.clamp(w.entities[i].x, 0, w.size)
         let y = std.num.clamp(w.entities[i].y, 0, w.size)
-        w.entities[i].x = x
-        w.entities[i].y = y
+        if !w.open {
+            w.entities[i].x = x
+            w.entities[i].y = y
+        }
         w.trails[i].spots[w.tick.to_u64() % TRAIL] = Spot { x, y }
         let c = (y / w.cell).to_u64() * w.side + (x / w.cell).to_u64()
         w.homes.push(c)
