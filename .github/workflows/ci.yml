@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest # standard runners are free while this repository is public
     timeout-minutes: 15
     env:
       BLOOD: 0.0.23 # keep in step with workspace.blood
@@ -20,6 +20,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood check
       - run: blood lint
+      - run: node --test web/tests/*.mjs
       - run: blood test
       - run: blood test --seeds 50 -k loss
       - run: blood build --release arena.server.main -o /tmp/arena-server
