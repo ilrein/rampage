@@ -1,0 +1,8 @@
+/// `arena`: the smallest game on Rampage. Players and wandering monsters share one field,
+/// and pressing attack hurts whoever stands close.
+Package {
+    name: "arena"
+    version: "0.1.0"
+    entry: "arena.server.main"
+    deps: [Dep { name: "rampage", caps: [.Clock, .Net, .Random] }]
+}

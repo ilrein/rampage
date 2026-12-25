@@ -1,0 +1,118 @@
+namespace rampage.tests
+
+@derive(Copy)
+priv struct Meadow {}
+
+/// The least a game can do: players start in the middle and walk 1 mm per unit of stick.
+impl rampage.Game for Meadow {
+    fn join(mut _g: Self, w: rampage.World) -> rampage.Entity {
+        rampage.Entity { kind: 1, hp: 100, x: w.size / 2, y: w.size / 2 }
+    }
+    fn tick(mut _g: Self, mut w: rampage.World) {
+        for i in 0..w.entities.len() {
+            let input = w.entities[i].input
+            w.entities[i].x += input.dx.to_i32()
+            w.entities[i].y += input.dy.to_i32()
+        }
+    }
+}
+
+test "client messages survive a round trip" (seed: u64, mut t: std.Tape) {
+    let input = rampage.Input {
+        seq: t.draw<u32>(), dx: t.draw<i8>(), dy: t.draw<i8>(), buttons: t.draw<u8>(),
+    }
+    let token = t.draw<u64>()
+    let messages: [rampage.FromClient; 4] = [
+        .Hello { version: t.draw<u16>() }, .Join { token }, .Move { token, input }, .Leave { token },
+    ]
+    let b = std.bytes.Bytes.new()
+    for m in messages {
+        m.encode(mut b)
+        assert rampage.FromClient.decode(b) == .Some(m)
+    }
+}
+
+test "a full snapshot survives a round trip and fits one datagram" (seed: u64, mut t: std.Tape) {
+    let b = std.bytes.Bytes.new()
+    let sent: Vec<rampage.Seen> = []
+    let count = t.pick(rampage.MAX_VISIBLE + 1)
+    rampage.begin_snapshot(9, 4, count, mut b)
+    for _ in 0..count {
+        let e = rampage.Seen {
+            id: t.draw<u32>(), kind: t.draw<u16>(), hp: t.draw<u16>(), x: t.draw<i32>(), y: t.draw<i32>(),
+        }
+        rampage.push_seen(e, mut b)
+        sent.push(e)
+    }
+    assert b.len() <= rampage.MAX_DATAGRAM
+    assert rampage.FromServer.decode(b) == .Some(.Snapshot { tick: 9, last_seq: 4, seen: move sent })
+}
+
+test "no bytes from the network can trap the decoders" (seed: u64, mut t: std.Tape) {
+    let b = std.bytes.Bytes.new()
+    let tags: [u8; 8] = [0, 1, 2, 3, 4, 17, 18, 19]
+    b.push_byte(tags[t.pick(8)])
+    for _ in 0..t.pick(60) { b.push_byte(t.draw<u8>()) }
+    let read = rampage.FromClient.decode(b) is .Some(_) || rampage.FromServer.decode(b) is .Some(_)
+    // The shortest real message has 7 bytes, so nothing below that may be accepted.
+    assert !read || b.len() >= 7
+}
+
+test "a stranger's Hello is never answered with more bytes than it had" {
+    let ask = std.bytes.Bytes.new()
+    let answer = std.bytes.Bytes.new()
+    rampage.FromClient.encode(.Hello { version: rampage.PROTOCOL }, mut ask)
+    rampage.encode_challenge(std.u64.MAX, mut answer)
+    assert answer.len() <= ask.len()
+}
+
+test "sequence numbers compare across the wrap" {
+    assert rampage.newer(1, 0) && !rampage.newer(0, 1) && !rampage.newer(5, 5)
+    assert rampage.newer(3, std.u32.MAX) && !rampage.newer(std.u32.MAX, 3)
+}
+
+test "near finds exactly what a full scan finds" (seed: u64, mut t: std.Tape) {
+    let size: i32 = 1000
+    let w = rampage.World.new(size, 20 + t.pick(400).to_i32())
+    for _ in 0..t.pick(40) {
+        // Some start outside; reindex must bring them back in.
+        let id = w.spawn(rampage.Entity { x: t.pick(1200).to_i32() - 100, y: t.pick(1200).to_i32() - 100 })
+        if t.pick(5) == 0 { w.despawn(id) }
+    }
+    w.reindex()
+    let x = t.pick(1001).to_i32()
+    let y = t.pick(1001).to_i32()
+    let radius = t.pick(500).to_i32()
+    let near: Vec<rampage.Near> = []
+    w.near(x, y, radius, mut near)
+    let expected: u64 = 0
+    for e in w.entities {
+        assert e.x >= 0 && e.x <= size && e.y >= 0 && e.y <= size
+        let dx = (e.x - x).to_i64()
+        let dy = (e.y - y).to_i64()
+        if dx * dx + dy * dy <= radius.to_i64() * radius.to_i64() { expected += 1 }
+    }
+    assert near.len() == expected
+    let hits: Set<u64> = Set.new()
+    for n in near { assert hits.insert(n.at) }
+}
+
+test "despawn keeps every other id findable" (seed: u64, mut t: std.Tape) {
+    let w = rampage.World.new(100, 10)
+    let live: Vec<u32> = []
+    for _ in 0..t.pick(40) {
+        if live.len() > 0 && t.pick(3) == 0 {
+            let at = t.pick(live.len())
+            w.despawn(live[at])
+            assert w.find(live[at]) is .None
+            let _ = live.swap_remove(at)?
+        } else {
+            live.push(w.spawn(rampage.Entity {}))
+        }
+    }
+    assert w.entities.len() == live.len()
+    for id in live {
+        let .Some(at) = w.find(id) else { return assert false }
+        assert w.entities[at].id == id
+    }
+}

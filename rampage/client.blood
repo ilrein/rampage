@@ -1,0 +1,102 @@
+/// A headless client: enough to join, steer and watch. Bots and tests use it, and it documents
+/// what a real game client has to do.
+namespace rampage
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Greeting, Joining, Playing }
+
+pub struct Client {
+    phase: Phase,
+    entity: u32,
+    /// The newest snapshot.
+    tick: u32,
+    acked: u32,
+    seen: Vec<Seen>,
+    snapshots: u64,
+    priv server: std.sys.SocketAddr,
+    priv token: u64,
+    priv seq: u32,
+    priv heard_ns: u64,
+    priv asked_ns: u64,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+}
+
+priv const RETRY_NS: u64 = 250_000_000
+priv const LOST_NS: u64 = 3_000_000_000
+
+pub fn Client.new(server: std.sys.SocketAddr) -> Client {
+    Client {
+        phase: .Greeting, entity: 0, tick: 0, acked: 0, seen: [], snapshots: 0, server,
+        token: 0, seq: 0, heard_ns: 0, asked_ns: 0,
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+    }
+}
+
+/// Where this client's own entity was in the newest snapshot.
+pub fn Client.me(c: Client) -> Option<Seen> {
+    for e in c.seen {
+        if e.id == c.entity { return .Some(e) }
+    }
+    .None
+}
+
+/// Reads what arrived on `fd`, then sends `input` (or the next step of joining). Call it once
+/// per client tick. A packet that can't be sent counts as lost.
+pub fn Client.update(mut c: Client, fd: std.os.Fd, now_ns: u64, input: Input) needs { std.sys.Net } {
+    while true {
+        c.rx.clear()
+        let more = try { std.sys.Net.recv_from(fd, mut c.rx, 2048)?.addr == c.server } catch { std.sys.IoError { .. } => break }
+        if more { c.handle(now_ns) }
+    }
+    if c.phase == .Playing && now_ns > c.heard_ns + LOST_NS { c.phase = .Greeting }
+    match c.phase {
+        .Playing => {
+            c.seq = c.seq.wrapping_add(1)
+            FromClient.encode(.Move { token: c.token, input: Input { seq: c.seq, ..input } }, mut c.tx)
+        }
+        _ => {
+            if c.asked_ns != 0 && now_ns < c.asked_ns + RETRY_NS { return }
+            c.asked_ns = now_ns
+            let ask: FromClient = if c.phase == .Joining { .Join { token: c.token } } else { .Hello { version: PROTOCOL } }
+            ask.encode(mut c.tx)
+        }
+    }
+    c.post(fd)
+}
+
+pub fn Client.leave(mut c: Client, fd: std.os.Fd) needs { std.sys.Net } {
+    FromClient.encode(.Leave { token: c.token }, mut c.tx)
+    c.post(fd)
+    c.phase = .Greeting
+}
+
+priv fn Client.post(mut c: Client, fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try { std.sys.Net.send_to(fd, c.server, c.tx)? } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn Client.handle(mut c: Client, now_ns: u64) {
+    match FromServer.decode(c.rx) {
+        .Some(.Challenge { token }) if c.phase == .Greeting => {
+            c.token = token
+            c.phase = .Joining
+            c.asked_ns = 0
+        }
+        .Some(.Welcome { entity, .. }) if c.phase == .Joining => {
+            c.entity = entity
+            c.phase = .Playing
+            c.tick = 0
+            c.heard_ns = now_ns
+        }
+        .Some(.Snapshot { tick, last_seq, seen }) if c.phase == .Playing => {
+            // Packets can arrive out of order; the newest wins.
+            if c.tick != 0 && !newer(tick, c.tick) { return }
+            c.tick = tick
+            c.acked = last_seq
+            c.seen = seen.clone()
+            c.snapshots += 1
+            c.heard_ns = now_ns
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,133 @@
+/// The whole server against real clients, on a simulated network and clock.
+namespace rampage.tests
+
+priv const TICK_NS: u64 = 50_000_000
+
+/// Runs `ticks` ticks: every client in turn sends `input`, then the server answers.
+priv fn play(
+    mut server: rampage.Server<Meadow>, fd: std.os.Fd,
+    mut clients: [rampage.Client], socks: [std.os.Fd],
+    input: rampage.Input, ticks: u64,
+) needs { std.sys.Net, std.sim.ClockCtrl } {
+    for _ in 0..ticks {
+        std.sim.ClockCtrl.advance(TICK_NS)
+        for i in 0..clients.len() { clients[i].update(socks[i], std.sim.ClockCtrl.peek_ns(), input) }
+        server.receive(fd)
+        server.tick(fd)
+    }
+}
+
+priv fn open_socket() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Its own function because Blood 0.0.23 refuses `socks[0]` as an argument in a scope that `defer`s
+/// draining `socks`.
+priv fn leave_first(mut clients: [rampage.Client], socks: [std.os.Fd]) needs { std.sys.Net } {
+    clients[0].leave(socks[0])
+}
+
+priv fn stands_at(w: rampage.World, e: rampage.Seen) -> bool {
+    let .Some(at) = w.find(e.id) else { return false }
+    w.entities[at].x == e.x && w.entities[at].y == e.y
+}
+
+test "players join and walk through heavy packet loss and jitter" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed,
+    } {
+        std.sim.TapeCtrl.seed(seed)
+        let fd = open_socket()?
+        defer std.sys.Net.close_quiet(move fd)
+        let socks = Vec.new_linear<std.os.Fd>()
+        defer socks.drain_with { move s => std.sys.Net.close_quiet(move s) }
+        for _ in 0..2 { socks.push_linear(open_socket()?) }
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let clients: Vec<rampage.Client> = [rampage.Client.new(addr), rampage.Client.new(addr)]
+        let server = rampage.Server.new(Meadow {}, rampage.Config {})?
+
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 3, max_jitter_ns: 120_000_000 })
+        play(mut server, fd, mut clients, socks, rampage.Input { dx: 10 }, 200)
+        for c in clients { assert c.phase == .Playing }
+        assert server.players() == 2 && server.world.entities.len() == 2
+
+        // Once the weather clears, everyone agrees on where everyone is.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        play(mut server, fd, mut clients, socks, rampage.Input {}, 10)
+        for c in clients {
+            assert c.seen.len() == 2
+            assert c.seen.all { e => stands_at(server.world, e) && e.x > server.world.size / 2 }
+        }
+
+        // One leaves politely, the other goes silent and is timed out.
+        leave_first(mut clients, socks)
+        server.receive(fd)
+        assert server.players() == 1
+        for _ in 0..101 { server.tick(fd) }
+        assert server.players() == 0 && server.world.entities.len() == 0
+    }
+}
+
+test "players only hear about what is near them" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed,
+    } {
+        let fd = open_socket()?
+        defer std.sys.Net.close_quiet(move fd)
+        let socks = Vec.new_linear<std.os.Fd>()
+        defer socks.drain_with { move s => std.sys.Net.close_quiet(move s) }
+        socks.push_linear(open_socket()?)
+        let clients = [rampage.Client.new(std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?))]
+        let server = rampage.Server.new(Meadow {}, rampage.Config { view: 1000 })?
+        let mid = server.world.size / 2
+        let beside = server.world.spawn(rampage.Entity { x: mid + 1000, y: mid })
+        let _ = server.world.spawn(rampage.Entity { x: mid + 1001, y: mid })
+        play(mut server, fd, mut clients, socks, rampage.Input {}, 5)
+        assert clients[0].seen.len() == 2
+        assert clients[0].seen.any { e => e.id == beside }
+
+        // In a crowd too big for one packet, a player still sees themselves.
+        for i in 0..200 { let _ = server.world.spawn(rampage.Entity { x: mid, y: mid + i.to_i32() % 3 }) }
+        play(mut server, fd, mut clients, socks, rampage.Input {}, 2)
+        assert clients[0].seen.len() == rampage.MAX_VISIBLE
+        assert clients[0].me() is .Some(_)
+    }
+}
+
+test "a token is worthless from any other address" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed,
+    } {
+        let fd = open_socket()?
+        defer std.sys.Net.close_quiet(move fd)
+        let honest = open_socket()?
+        defer std.sys.Net.close_quiet(move honest)
+        let thief = open_socket()?
+        defer std.sys.Net.close_quiet(move thief)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let server = rampage.Server.new(Meadow {}, rampage.Config {})?
+        let b = std.bytes.Bytes.new()
+
+        rampage.FromClient.encode(.Hello { version: rampage.PROTOCOL }, mut b)
+        let _ = std.sys.Net.send_to(honest, addr, b)?
+        server.receive(fd)
+        b.clear()
+        let _ = std.sys.Net.recv_from(honest, mut b, 2048)?
+        let .Some(.Challenge { token }) = rampage.FromServer.decode(b) else { return assert false }
+
+        rampage.FromClient.encode(.Join { token }, mut b)
+        let _ = std.sys.Net.send_to(thief, addr, b)?
+        server.receive(fd)
+        assert server.players() == 0 && server.stats.rejected == 1
+        let _ = std.sys.Net.send_to(honest, addr, b)?
+        server.receive(fd)
+        assert server.players() == 1
+        rampage.FromClient.encode(.Leave { token }, mut b)
+        let _ = std.sys.Net.send_to(thief, addr, b)?
+        server.receive(fd)
+        assert server.players() == 1 && server.stats.rejected == 2
+    }
+}

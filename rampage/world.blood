@@ -1,0 +1,121 @@
+/// The world: every entity, and a grid that finds the ones near a point.
+namespace rampage
+
+@derive(Copy, Eq, Show)
+pub struct Entity {
+    id: u32 = 0,
+    /// The game decides what a kind means.
+    kind: u16 = 0,
+    hp: u16 = 0,
+    /// Millimetres from the world's corner. Whole numbers, so every machine agrees.
+    x: i32 = 0,
+    y: i32 = 0,
+    /// The player's latest input; stays empty for entities no player controls.
+    input: Input = Input {},
+}
+
+pub struct World {
+    /// Packed, in no particular order. A game may change anything in place except `id`.
+    entities: Vec<Entity>,
+    /// Side length in millimetres. Positions are kept within `0..=size`.
+    size: i32,
+    tick: u32,
+    priv slots: Map<u32, u64>,
+    priv next_id: u32,
+    priv cell: i32,
+    priv side: u64,
+    /// `items[starts[c]..starts[c + 1]]` are the indices of the entities in cell `c`.
+    priv starts: Vec<u64>,
+    priv items: Vec<u64>,
+    priv homes: Vec<u64>,
+}
+
+pub fn World.new(size: i32, cell: i32) -> World requires size > 0 && cell > 0 {
+    let side = (size / cell).to_u64() + 1
+    World {
+        entities: [], size, tick: 0, slots: Map.new(), next_id: 1, cell, side,
+        starts: Vec.filled<u64>(side * side + 1, 0), items: [], homes: [],
+    }
+}
+
+/// Adds `e` under a fresh id. `near` finds it after the next `reindex`.
+pub fn World.spawn(mut w: World, e: Entity) -> u32 {
+    let id = w.next_id
+    w.next_id += 1
+    w.slots.insert(id, w.entities.len())
+    w.entities.push(Entity { id, ..e })
+    id
+}
+
+pub fn World.despawn(mut w: World, id: u32) {
+    let .Some(at) = w.slots.remove(id) else { return }
+    let last = w.entities.len() - 1
+    if at != last {
+        let moved = w.entities[last]
+        w.entities[at] = moved
+        w.slots.insert(moved.id, at)
+    }
+    w.entities.truncate(last)
+}
+
+/// Where `id` sits in `entities` until the next spawn or despawn.
+pub fn World.find(w: World, id: u32) -> Option<u64> { w.slots.lookup(id) }
+
+/// Clamps every position into the world and rebuilds the grid with a counting sort.
+pub fn World.reindex(mut w: World) {
+    let n = w.entities.len()
+    let cells = w.side * w.side
+    for s in mut w.starts { s = 0 }
+    w.homes.clear()
+    for i in 0..n {
+        let x = std.num.clamp(w.entities[i].x, 0, w.size)
+        let y = std.num.clamp(w.entities[i].y, 0, w.size)
+        w.entities[i].x = x
+        w.entities[i].y = y
+        let c = (y / w.cell).to_u64() * w.side + (x / w.cell).to_u64()
+        w.homes.push(c)
+        w.starts[c + 1] += 1
+    }
+    for c in 0..cells { w.starts[c + 1] += w.starts[c] }
+    w.items.clear()
+    for _ in 0..n { w.items.push(0) }
+    // Fill each cell from its end, which leaves `starts` pointing at the beginnings.
+    for i in 0..n {
+        let c = w.homes[i] + 1
+        w.starts[c] -= 1
+        w.items[w.starts[c]] = i
+    }
+    // Every entry moved down by its own cell's count, so entry `c + 1` now starts cell `c`.
+    for c in 0..cells { w.starts[c] = w.starts[c + 1] }
+    w.starts[cells] = n
+}
+
+@derive(Copy, Eq, Show)
+pub struct Near {
+    /// Index into `World.entities`.
+    at: u64,
+    /// Squared distance in square millimetres.
+    dist2: i64,
+}
+
+/// Fills `out` with the entities at most `radius` from `(x, y)`, as of the last `reindex`.
+pub fn World.near(w: World, x: i32, y: i32, radius: i32, mut out: Vec<Near>) {
+    out.clear()
+    let r = radius.to_i64()
+    let cell = w.cell.to_i64()
+    let top = w.side.to_i64() - 1
+    let x0 = std.num.clamp((x.to_i64() - r) / cell, 0, top).to_u64()
+    let x1 = std.num.clamp((x.to_i64() + r) / cell, 0, top).to_u64()
+    let y0 = std.num.clamp((y.to_i64() - r) / cell, 0, top).to_u64()
+    let y1 = std.num.clamp((y.to_i64() + r) / cell, 0, top).to_u64()
+    for cy in y0..=y1 {
+        for k in w.starts[cy * w.side + x0]..w.starts[cy * w.side + x1 + 1] {
+            let at = w.items[k]
+            if at >= w.entities.len() { continue }
+            let dx = w.entities[at].x.to_i64() - x.to_i64()
+            let dy = w.entities[at].y.to_i64() - y.to_i64()
+            let dist2 = dx * dx + dy * dy
+            if dist2 <= r * r { out.push(Near { at, dist2 }) }
+        }
+    }
+}

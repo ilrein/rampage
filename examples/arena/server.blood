@@ -1,0 +1,43 @@
+/// The game server: `blood run --release arena.server.main -- [PORT] [WOLVES] [METRES]`.
+/// METRES is the side of the field.
+namespace arena.server
+
+priv const REPORT_TICKS: u64 = 100
+
+/// The number in argument `at`, or `fallback` when it's missing or not a number.
+pub fn number(at: u64, fallback: u64) -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    if at < args.len() { std.num.parse_u64(args[at]) ?? fallback } else { fallback }
+}
+
+priv fn serve() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno } {
+    let port = number(0, 7777).to_u16()
+    let metres = std.num.clamp(number(2, 1000), 10, 100_000).to_i32()
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let server = rampage.Server.new(arena.Arena.new(std.sys.Clock.now()), rampage.Config { world_size: metres * 1000 })?
+    server.game.populate(mut server.world, number(1, 1000))
+    std.sys.Stdio.eprintln("arena: listening on UDP port $port")
+    while true {
+        let before = server.stats
+        let began = std.sys.Clock.now()
+        server.run(fd, .Some(REPORT_TICKS))?
+        let s = server.stats
+        let ms = std.num.max((std.sys.Clock.now() - began) / 1_000_000, 1)
+        let kbit = (s.bytes_sent - before.bytes_sent) * 8 / ms
+        std.sys.Stdio.eprintln(
+            "tick ${server.world.tick}: ${server.players()} players, ${s.snapshots - before.snapshots} snapshots in $ms ms, $kbit kbit/s out, ${s.skipped - before.skipped} ticks skipped",
+        )
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { serve()?; 0 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("arena: $path: $kind"); 1 }
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("arena: no random bytes from the system"); 1 }
+        }
+    }
+}

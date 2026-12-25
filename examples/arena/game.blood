@@ -1,0 +1,87 @@
+/// Arena's rules.
+namespace arena
+
+pub const PLAYER: u16 = 1
+pub const WOLF: u16 = 2
+pub const ATTACK: u8 = 1
+priv const FULL_HP: u16 = 100
+/// Millimetres per tick at full stick: 5 m/s at 20 ticks a second.
+priv const SPEED: i32 = 250
+priv const REACH: i32 = 2_000
+priv const DAMAGE: u16 = 5
+
+pub struct Arena {
+    dice: u64,
+    near: Vec<rampage.Near>,
+}
+
+pub fn Arena.new(seed: u64) -> Arena { Arena { dice: seed | 1, near: [] } }
+
+/// A number below `n`, from a xorshift generator: the same seed plays the same game.
+pub fn Arena.roll(mut g: Arena, n: u64) -> u64 requires n > 0 {
+    let d = g.dice
+    d = d ^ (d << 13)
+    d = d ^ (d >> 7)
+    d = d ^ (d << 17)
+    g.dice = d
+    d % n
+}
+
+priv fn Arena.place(mut g: Arena, size: i32) -> (i32, i32) {
+    let side = size.to_u64() + 1
+    (g.roll(side).to_i32(), g.roll(side).to_i32())
+}
+
+/// Scatters `count` wolves over the world.
+pub fn Arena.populate(mut g: Arena, mut w: rampage.World, count: u64) {
+    for _ in 0..count {
+        let (x, y) = g.place(w.size)
+        let _ = w.spawn(rampage.Entity { kind: WOLF, hp: FULL_HP, x, y })
+    }
+}
+
+impl rampage.Game for Arena {
+    fn join(mut g: Self, w: rampage.World) -> rampage.Entity {
+        let (x, y) = g.place(w.size)
+        rampage.Entity { kind: PLAYER, hp: FULL_HP, x, y }
+    }
+
+    fn tick(mut g: Self, mut w: rampage.World) {
+        for i in 0..w.entities.len() {
+            let e = w.entities[i]
+            if e.kind == WOLF {
+                // Wolves pick a new heading now and then.
+                if g.roll(40) == 0 {
+                    w.entities[i].input.dx = (g.roll(255).to_i32() - 127).to_i8()
+                    w.entities[i].input.dy = (g.roll(255).to_i32() - 127).to_i8()
+                }
+            } else if e.input.buttons & ATTACK != 0 {
+                w.near(e.x, e.y, REACH, mut g.near)
+                for n in g.near {
+                    if n.at != i { w.entities[n.at].hp -= std.num.min(w.entities[n.at].hp, DAMAGE) }
+                }
+            }
+        }
+        for i in 0..w.entities.len() {
+            if w.entities[i].hp == 0 {
+                let (x, y) = g.place(w.size)
+                w.entities[i].hp = FULL_HP
+                w.entities[i].x = x
+                w.entities[i].y = y
+                continue
+            }
+            // The client only says which way; the server decides how far.
+            let (dx, dy) = stride(w.entities[i].input)
+            w.entities[i].x += dx
+            w.entities[i].y += dy
+        }
+    }
+}
+
+/// How far `input` moves someone in one tick. Diagonals are no faster than straight lines.
+pub fn stride(input: rampage.Input) -> (i32, i32) {
+    let dx = input.dx.to_i32()
+    let dy = input.dy.to_i32()
+    let len = std.num.max((dx * dx + dy * dy).to_f64().sqrt().to_i32(), 127)
+    (dx * SPEED / len, dy * SPEED / len)
+}

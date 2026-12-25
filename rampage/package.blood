@@ -1,0 +1,8 @@
+/// `rampage`: an authoritative, fixed-tick UDP server for MMORPGs. The game's rules implement
+/// `Game`; Rampage owns the network, the sessions, the world and who can see whom.
+Package {
+    name: "rampage"
+    version: "0.1.0"
+    caps: [.Clock, .Net, .Random]
+    test_caps: [.Clock, .Net, .Random, .Scheduler]
+}
