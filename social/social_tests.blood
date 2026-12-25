@@ -137,6 +137,26 @@ test "guilds are the same after a restart" {
     }
 }
 
+test "what doesn't fit in one go waits its turn" {
+    let p = social.Pack.new()
+    for who in 0u64..400 { p.ask(.Gone { who, stamp: 1 }) }
+    assert p.take(0).len() == 0
+    let next: u64 = 0
+    for room in [3u64, 0, 1, 100] {
+        for m in p.take(room) {
+            assert m.len() <= rampage.MAX_MESSAGE
+            let at: u64 = 0
+            while at < m.len() {
+                let .Some((ask, end)) = social.Ask.read(m, at) else { return assert false }
+                assert ask == .Gone { who: next, stamp: 1 }
+                next += 1
+                at = end
+            }
+        }
+    }
+    assert next == 400 && p.take(9).len() == 0
+}
+
 /// The world of the game servers: people stand around.
 @derive(Copy)
 struct Room {}
@@ -238,8 +258,8 @@ test "every whisper and guild line arrives once while players keep crossing, thr
         let hall = rampage.Server.new(social.Desk.new(social.Hall.new()), KEY, social.HALL, social.config())?
         let db = Shelf { versions: Map.new() }
         let desk_db = Shelf { versions: Map.new() }
-        let front1 = social.Front.new(at_hall, KEY, 1)
-        let front2 = social.Front.new(at_hall, KEY, 2)
+        let front1 = social.Front.new(.Some(at_hall), KEY, 1)
+        let front2 = social.Front.new(.Some(at_hall), KEY, 2)
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 5, max_jitter_ns: 60_000_000 })
         let a = player(at1, 1, 1)?
         let b = player(at2, 2, 2)?
@@ -345,7 +365,7 @@ test "the game goes on without the hall, and finds it again after a crash" {
         let sock = open_socket()?
         defer std.sys.Net.close_quiet(move sock)
         let s = rampage.Server.new(Room {}, KEY, 1, rampage.Config {})?
-        let front = social.Front.new(std.sys.SocketAddr.localhost(std.sys.Net.local_port(hall_fd)?), KEY, 1)
+        let front = social.Front.new(.Some(std.sys.SocketAddr.localhost(std.sys.Net.local_port(hall_fd)?)), KEY, 1)
         let hall = rampage.Server.new(social.Desk.new(social.Hall.new()), KEY, social.HALL, social.config())?
         let db = Shelf { versions: Map.new() }
         let desk_db = Shelf { versions: Map.new() }
@@ -380,7 +400,7 @@ test "the game goes on without the hall, and finds it again after a crash" {
             social.send_all(mut hall)
         }
         assert front.is_up()
-        assert front.guild_of(1) == called("Owls")
+        for e in s.world.entities { assert s.world.label(e.id).tag == called("Owls") }
         assert heard_all == "You founded Owls. Invite people with /guild invite NAME.\nGuilds and whispers are out of reach right now.\nguild: hello\n"
     }
 }

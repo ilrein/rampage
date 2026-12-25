@@ -21,7 +21,7 @@ pub struct Client {
     seen: Vec<Seen>,
     snapshots: u64,
     /// The names this client has asked for with `who`.
-    names: Map<u32, Name>,
+    names: Map<u32, Label>,
     /// Guaranteed messages, to and from the game.
     mail: Reliable,
     /// How many packets of guaranteed messages one `update` may send.
@@ -132,7 +132,7 @@ priv fn Client.handle(mut c: Client, now_ns: u64) {
             c.snapshots += 1
         }
         .Some(.Mail) if c.phase == .Playing => { let _ = c.mail.read(now_ns, c.plain, 1) }
-        .Some(.Names) => { for (id, name) in read_names(c.plain) { c.names.insert(id, name) } }
+        .Some(.Names) => { for (id, label) in read_names(c.plain) { c.names.insert(id, label) } }
         .Some(.Bye { why }) => {
             c.phase = .Over
             c.why = why

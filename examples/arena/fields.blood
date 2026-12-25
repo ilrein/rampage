@@ -1,0 +1,97 @@
+/// Several arenas side by side, each on a server of its own. Whoever walks off the east side of one comes
+/// in on the west side of the next, with their gold.
+namespace arena
+
+/// This close to a side that leads on, you are handed over. The other server puts you down a bit further
+/// in, so that nobody bounces back.
+priv const DOORSTEP: i32 = 1_000
+priv const INSIDE: i32 = 2_500
+/// A server that says nothing for this long counts as down.
+priv const SILENCE_NS: u64 = 3_000_000_000
+priv const BEAT_NS: u64 = 1_000_000_000
+
+/// Where this server is in the row.
+pub struct Row {
+    /// Where players reach each server, from west to east. Server 1 comes first.
+    places: Vec<std.sys.SocketAddr>,
+    zone: cluster.Zone,
+    directory: cluster.Directory,
+    now_ns: u64 = 0,
+    beat_ns: u64 = 0,
+}
+
+pub fn Row.new(move places: Vec<std.sys.SocketAddr>, zone: cluster.Zone, key: [u8; 32]) -> Row requires zone.id >= 1 && zone.id.to_u64() <= places.len() {
+    // The servers' own messages get a key that says nothing about the one for logins.
+    let b = std.bytes.Bytes.new()
+    b.push_str("arena row ")
+    b.push_bytes(key)
+    let hash = std.crypto.sha256(b)
+    let own: [u8; 16] = [0; 16]
+    for i in 0..16u64 { own[i] = hash[i] }
+    Row { places: move places, zone, directory: cluster.Directory.new(own, SILENCE_NS) }
+}
+
+/// Where the servers talk to each other: a hundred ports above where players connect.
+pub fn back_door(place: std.sys.SocketAddr) -> std.sys.SocketAddr { place.with_port(place.port() + 100) }
+
+/// Tells the other servers that we are here, once a second, and hears which of them are. `fd` is bound to
+/// our back door.
+pub fn Row.gossip(mut r: Row, fd: std.os.Fd, now_ns: u64, wall_ns: u64, players: u32, capacity: u32) needs { std.sys.Net } {
+    r.now_ns = now_ns
+    let b = std.bytes.Bytes.new()
+    for _ in 0..100 {
+        b.clear()
+        let more = try { let _ = std.sys.Net.recv_from(fd, mut b, 2048)?; true } catch { std.sys.IoError { .. } => false }
+        if !more { break }
+        let _ = r.directory.hear(b, now_ns)
+    }
+    if now_ns < r.beat_ns { return }
+    r.beat_ns = now_ns + BEAT_NS
+    let me = r.zone.id.to_u64() - 1
+    r.directory.encode(cluster.ZoneInfo { zone: r.zone.id, addr: r.places[me], players, capacity }, wall_ns, mut b)
+    for i in 0..r.places.len() {
+        if i == me { continue }
+        // One that is down will hear the next.
+        let _ = try { std.sys.Net.send_to(fd, back_door(r.places[i]), b)? } catch { std.sys.IoError { .. } => 0 }
+    }
+}
+
+/// The server that `x` leads to on a field of `size`, and the `x` there.
+pub fn Row.beyond(r: Row, x: i32, size: i32) -> Option<(u32, i32)> {
+    if x >= size - DOORSTEP && r.zone.id.to_u64() < r.places.len() { return .Some((r.zone.id + 1, INSIDE)) }
+    if x <= DOORSTEP && r.zone.id > 1 { return .Some((r.zone.id - 1, size - INSIDE)) }
+    .None
+}
+
+/// Hands everyone who walked off this field to the next server, if it's up. Call it after each tick.
+pub fn hand_over(mut s: rampage.Server<Arena>) {
+    if s.game.row.len() == 0 { return }
+    let leaving: Vec<(u32, rampage.Place, Vec<u8>)> = []
+    for e in s.world.entities {
+        if e.character == 0 { continue }
+        let row: view Row = s.game.row[0]
+        let .Some((zone, x)) = row.beyond(e.x, s.world.size) else { continue }
+        let .Some(next) = row.directory.find(zone, row.now_ns) else { continue }
+        if next.is_full() { continue }
+        let c = cluster.Character { id: e.character, x, y: e.y, data: s.game.belongings(e) }
+        leaving.push((e.id, rampage.Place { addr: next.addr, number: zone }, row.zone.depart(c, zone)))
+    }
+    for (id, to, last) in move leaving { let _ = s.redirect(id, to, move last) }
+}
+
+/// Decides whether `character`, stored as `saved`, plays here.
+pub fn Row.admit(r: Row, character: u64, saved: Option<Vec<u8>>) -> rampage.Door {
+    let fresh = cluster.Character { id: character, x: 0, y: 0, data: [] }
+    match r.zone.admit(character, saved) {
+        .Here { claim, .. } => .Claim { bytes: claim }
+        .Elsewhere { zone } => {
+            match r.directory.find(zone, r.now_ns) {
+                .Some(there) => .Elsewhere { place: rampage.Place { addr: there.addr, number: zone } }
+                .None => .Closed
+            }
+        }
+        // Someone from when this arena stood alone would be one of those.
+        .Unreadable => .Closed
+        .New => .Claim { bytes: r.zone.keep(fresh) }
+    }
+}

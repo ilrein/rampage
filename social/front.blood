@@ -13,11 +13,11 @@ priv const GHOST_NS: u64 = 10_000_000_000
 priv const BURST: u32 = 8
 priv const PER_COMMAND_NS: u64 = 500_000_000
 
+@derive(Copy)
 priv struct Guest {
     entity: u32,
     stamp: u64,
     guild: u64,
-    title: rampage.Name,
     /// The last round of looking around that found them.
     seen: u64,
     /// When they left; until the hall says goodbye, what comes for them goes back.
@@ -28,7 +28,7 @@ priv struct Guest {
 }
 
 pub struct Front {
-    priv hall: std.sys.SocketAddr,
+    priv hall: Option<std.sys.SocketAddr>,
     priv key: [u8; 32],
     priv zone: u32,
     /// The connection, if there is one.
@@ -41,18 +41,13 @@ pub struct Front {
     priv pack: Pack,
 }
 
-/// For game server number `zone`. All servers and the hall share `key`, the one login tickets use.
-pub fn Front.new(hall: std.sys.SocketAddr, key: [u8; 32], zone: u32) -> Front {
+/// For game server number `zone`. Without a `hall`, commands get a polite no. All servers and the hall share `key`, the one login tickets use.
+pub fn Front.new(hall: Option<std.sys.SocketAddr>, key: [u8; 32], zone: u32) -> Front {
     Front { hall, key, zone, line: [], greeted: false, next_try_ns: 0, guests: Map.new(), round: 0, pack: Pack.new() }
 }
 
 /// Whether the hall is there.
 pub fn Front.is_up(f: Front) -> bool { f.greeted }
-
-/// The guild `character` is in; empty for none, or when we don't know.
-pub fn Front.guild_of(f: Front, character: u64) -> rampage.Name {
-    if f.guests.lookup(character) is .Some(g) { g.title } else { rampage.Name.of(b"") }
-}
 
 /// Call it after every tick of `s`. `fd` is a non-blocking UDP socket for the hall alone, and `typed` holds
 /// the commands since the last call: who, by character, and what.
@@ -103,13 +98,14 @@ pub fn Front.close(mut f: Front, fd: std.os.Fd) needs { std.sys.Net } {
 }
 
 priv fn Front.connect(mut f: Front, now_ns: u64, unix_s: u64) needs { std.sys.Random } {
+    let .Some(hall) = f.hall else { return }
     if f.line.len() > 0 || now_ns < f.next_try_ns { return }
     let fresh = try { std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)? } catch { std.os.Errno { .. } => return }
     let random: [u8; 64] = [0; 64]
     for i in 0..64u64 { random[i] = fresh[i] }
     // We share the key, so we can be our own login service.
     let grant = rampage.Grant.issue(f.key, random, f.zone.to_u64(), rampage.Name.of(b"zone"), HALL, unix_s + TICKET_S)
-    let line = rampage.Client.new(f.hall, move grant, std.bytes.load_u64_le(fresh, 64))
+    let line = rampage.Client.new(hall, move grant, std.bytes.load_u64_le(fresh, 64))
     line.mail_packets = 20
     f.line.push(move line)
 }
@@ -119,7 +115,7 @@ priv fn Front.hang_up(mut f: Front, now_ns: u64) {
     f.greeted = false
     f.next_try_ns = now_ns + 1_000_000_000
     // The next connection starts afresh, with everyone who is here then.
-    let _ = f.pack.take()
+    f.pack = Pack.new()
 }
 
 /// Finds out who came and who left.
@@ -139,7 +135,7 @@ priv fn Front.look_around<G: rampage.Game>(mut f: Front, s: rampage.Server<G>, n
         }
         let stamp = s.version_of(e.character)
         f.guests.insert(e.character, Guest {
-            entity: e.id, stamp, guild, title: rampage.Name.of(b""), seen: f.round, left_ns: 0, may: BURST, since_ns: now_ns,
+            entity: e.id, stamp, guild, seen: f.round, left_ns: 0, may: BURST, since_ns: now_ns,
         })
         if f.greeted { f.pack.ask(.Here { who: e.character, stamp, new: true, name: s.world.name_of(e.id) }) }
     }
@@ -176,8 +172,10 @@ priv fn Front.heed(mut f: Front, mut w: rampage.World, t: Tell) {
         }
         .Badge { who, guild, title } => {
             let .Some(g) = f.guests.lookup(who) else { return }
-            f.guests.insert(who, Guest { guild, title, ..g })
-            if g.left_ns == 0 { w.tell(g.entity, LANE_SOCIAL, Line { kind: BADGE, name: title, text: [] }.for_player()) }
+            f.guests.insert(who, Guest { guild, ..g })
+            if g.left_ns != 0 { return }
+            w.tag(g.entity, title)
+            w.tell(g.entity, LANE_SOCIAL, Line { kind: BADGE, name: title, text: [] }.for_player())
         }
         .Farewell { who, stamp } => {
             let .Some(g) = f.guests.lookup(who) else { return }
@@ -199,11 +197,5 @@ priv fn Front.deliver(mut f: Front, mut w: rampage.World, who: u64, line: Line) 
 
 priv fn Front.flush(mut f: Front) {
     if !f.greeted || f.line.len() == 0 { return }
-    for m in f.pack.take() {
-        if f.line[0].mail.queue(0, m) != .Yes {
-            // The hall has stopped listening. Start over with a new connection.
-            f.line[0].phase = .Over
-            return
-        }
-    }
+    for m in f.pack.take(IN_FLIGHT.saturating_sub(f.line[0].mail.waiting())) { let _ = f.line[0].mail.queue(0, m) }
 }

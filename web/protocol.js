@@ -1,4 +1,4 @@
-// The browser's side of Rampage's messages, protocol 3. It mirrors rampage/wire.blood,
+// The browser's side of Rampage's messages, protocol 4. It mirrors rampage/wire.blood,
 // rampage/snapshot.blood and rampage/client.blood: change them together. The gateway logs us in and
 // does the encryption. One WebSocket message holds one message. Snapshots can go missing; mail can't.
 
@@ -8,8 +8,10 @@ const HEADER = 15;
 const NEW = 255;
 const STEP = 1, JUMP = 2, HP = 4, KIND = 8;
 const LOST_MS = 10_000;
-const MSG_MOVE = 3, MSG_LEAVE = 4, MSG_MAIL = 5;
-const MSG_WELCOME = 18, MSG_SNAPSHOT = 19, MSG_BYE = 20, MSG_MOVED = 21;
+const MSG_MOVE = 3, MSG_LEAVE = 4, MSG_MAIL = 5, MSG_WHO = 6;
+const MSG_WELCOME = 18, MSG_SNAPSHOT = 19, MSG_BYE = 20, MSG_MOVED = 21, MSG_NAMES = 22;
+/** How many entities one question may be about. */
+export const MAX_WHO = 40;
 /** Why the server said goodbye. */
 export const BYE = { LEFT: 0, ELSEWHERE: 1, LATER: 2, FULL: 3 };
 
@@ -40,6 +42,35 @@ export function encodeMail(lane, body) {
   b.set([MSG_MAIL, lane]);
   b.set(body, 2);
   return b.buffer;
+}
+
+/** Asks what entities are called. The answer may get lost, so ask again. */
+export function encodeWho(ids) {
+  const v = new DataView(new ArrayBuffer(1 + ids.length * 4));
+  v.setUint8(0, MSG_WHO);
+  ids.forEach((id, i) => v.setUint32(1 + i * 4, id, true));
+  return v.buffer;
+}
+
+/** The answer: [{ id, name, tag }], where a tag is a guild, or "". What is damaged ends the list. */
+export function decodeNames(buffer) {
+  const v = new DataView(buffer), all = [];
+  let at = 1;
+  const word = () => {
+    const from = at + 1, end = from + v.getUint8(at);
+    if (end > v.byteLength) throw new RangeError("it ended too soon");
+    at = end;
+    return new TextDecoder().decode(new Uint8Array(buffer, from, end - from));
+  };
+  try {
+    while (at < v.byteLength) {
+      const id = v.getUint32(at, true);
+      at += 4;
+      const name = word(), tag = word();
+      all.push({ id, name, tag });
+    }
+  } catch (e) { if (!(e instanceof RangeError)) throw e; }
+  return all;
 }
 
 /** Whether `a` comes after `b`, across the wrap at 2^32. */
@@ -97,7 +128,8 @@ export function applySnapshot(v, base) {
 /**
  * Steers and watches, for as long as one WebSocket lasts. It knows nothing about WebSockets: give it
  * `send(buffer)`, pass what arrives to `receive`, and call `tick` once per client tick.
- * `on.snapshot({tick, lastSeq, seen, now})` and `on.mail(lane, bytes)` tell what happened.
+ * `on.snapshot({tick, lastSeq, seen, now})`, `on.mail(lane, bytes)`, `on.names(list)` and `on.moved()`
+ * tell what happened.
  */
 export class Session {
   constructor(send, on = {}) {
@@ -132,6 +164,8 @@ export class Session {
 
   mail(lane, body) { if (this.phase === "playing") this.send(encodeMail(lane, body)); }
 
+  who(ids) { if (this.phase === "playing") this.send(encodeWho(ids.slice(0, MAX_WHO))); }
+
   leave() {
     if (this.phase === "playing") this.send(Uint8Array.of(MSG_LEAVE).buffer);
     this.phase = "over";
@@ -161,11 +195,14 @@ export class Session {
       this.on.snapshot?.({ tick, lastSeq: v.getUint32(9, true), seen, now });
     } else if (tag === MSG_MAIL && v.byteLength >= 2) {
       this.on.mail?.(v.getUint8(1), new Uint8Array(buffer, 2));
+    } else if (tag === MSG_NAMES) {
+      this.on.names?.(decodeNames(buffer));
     } else if (tag === MSG_BYE && v.byteLength === 2) {
       this.phase = "over";
       this.why = v.getUint8(1);
     } else if (tag === MSG_MOVED) {
       this.restart(); // the gateway is logging us in at another server
+      this.on.moved?.();
     }
   }
 }

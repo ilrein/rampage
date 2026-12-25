@@ -8,6 +8,8 @@ const FAR = 10_000; // millimetres: a respawn, not a stride
 export class Trail {
   constructor() { this.snaps = []; this.offset = null; }
 
+  clear() { this.snaps = []; this.offset = null; }
+
   newest() { return this.snaps[this.snaps.length - 1]; }
 
   push(snap) {
@@ -58,6 +60,9 @@ export class Walker {
     /** What the last correction moved us by; it fades instead of showing as a jerk. */
     this.slip = { x: 0, y: 0 };
   }
+
+  /** Forgets where we were, for a new server. */
+  clear() { this.pending = []; this.from = this.to = null; this.slip = { x: 0, y: 0 }; }
 
   within(x, y) {
     const top = this.size || Infinity;

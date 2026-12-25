@@ -54,7 +54,7 @@ pub struct World {
     /// One for each of `entities`, in the same order.
     priv trails: Vec<Trail>,
     /// Entities that have a name: all players, and whatever else the game names with `World.name`.
-    priv names: Map<u32, Name>,
+    priv names: Map<u32, Label>,
     priv slots: Map<u32, u64>,
     priv next_id: u32,
     priv cell: i32,
@@ -87,10 +87,15 @@ pub fn World.spawn(mut w: World, e: Entity) -> u32 {
 }
 
 /// Gives entity `id` a name, which clients can ask for. Players already have theirs.
-pub fn World.name(mut w: World, id: u32, name: Name) { w.names.insert(id, name) }
+pub fn World.name(mut w: World, id: u32, name: Name) { w.names.insert(id, Label { name, ..w.label(id) }) }
+
+/// Shows `tag` next to the name of `id`, such as their guild. An empty one shows nothing.
+pub fn World.tag(mut w: World, id: u32, tag: Name) { w.names.insert(id, Label { tag, ..w.label(id) }) }
 
 /// What `id` is called; empty if it has no name.
-pub fn World.name_of(w: World, id: u32) -> Name { w.names.lookup(id) ?? Name {} }
+pub fn World.name_of(w: World, id: u32) -> Name { w.label(id).name }
+
+pub fn World.label(w: World, id: u32) -> Label { w.names.lookup(id) ?? Label {} }
 
 pub fn World.despawn(mut w: World, id: u32) {
     let _ = w.names.remove(id)

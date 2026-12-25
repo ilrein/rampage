@@ -10,6 +10,7 @@ pub struct Desk {
     hall: Hall,
     /// The entity that stands for each game server.
     priv zones: Map<u32, u32>,
+    /// What each of them has yet to hear.
     priv packs: Map<u32, Pack>,
 }
 
@@ -37,24 +38,26 @@ impl rampage.Game for Desk {
 
     fn left(mut g: Self, mut _w: rampage.World, zone: u64) {
         let _ = g.zones.remove(zone.to_u32())
+        let _ = g.packs.remove(zone.to_u32())
         g.hall.zone_lost(zone.to_u32())
     }
 
     fn tick(mut _g: Self, mut _w: rampage.World) {}
 }
 
-/// Sends what the hall has to say. Call it after each tick.
+/// Sends what the hall has to say, as fast as each server takes it. Call it after each tick.
 pub fn send_all(mut s: rampage.Server<Desk>) {
-    let packs: Map<u32, Pack> = Map.new()
     for o in std.mem.take(mut s.game.hall.out) {
-        let p = packs.remove(o.zone) ?? Pack.new()
+        // Whoever isn't connected starts afresh when they are.
+        if !s.game.zones.contains(o.zone) { continue }
+        let p = s.game.packs.remove(o.zone) ?? Pack.new()
         p.tell(o.tell)
-        packs.insert(o.zone, move p)
+        s.game.packs.insert(o.zone, move p)
     }
-    for zone in packs.keys() {
-        let .Some(entity) = s.game.zones.lookup(zone) else { continue }
-        let .Some(p) = packs.remove(zone) else { continue }
-        for m in p.take() { s.world.tell(entity, 0, m) }
+    for (zone, entity) in s.game.zones.entries() {
+        let .Some(p) = s.game.packs.remove(zone) else { continue }
+        for m in p.take(IN_FLIGHT.saturating_sub(s.unheard(entity))) { s.world.tell(entity, 0, m) }
+        s.game.packs.insert(zone, move p)
     }
 }
 

@@ -103,7 +103,7 @@ test "players join, walk, talk and come back through heavy packet loss" (seed: u
             ask_who(mut clients, socks, ids)
             play(mut server, mut db, fd, mut clients, socks, rampage.Input {}, 1)
         }
-        assert clients[0].names.lookup(ids[1]) == .Some(rampage.Name.of(b"Player 2")) && clients[0].names.len() == 2
+        assert clients[0].names.lookup(ids[1]) == .Some(rampage.Label { name: rampage.Name.of(b"Player 2") }) && clients[0].names.len() == 2
         // Only those already in the world hear what is said in it, so speak once both are.
         for n in 0..10u8 { assert clients[0].mail.queue(rampage.LANE_CHAT, [n]) is .Yes }
         play(mut server, mut db, fd, mut clients, socks, rampage.Input { dx: 10 }, 40)

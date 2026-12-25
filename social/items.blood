@@ -175,8 +175,17 @@ priv fn Pack.close(mut p: Pack) {
     p.open.clear()
 }
 
-/// Everything packed so far.
-pub fn Pack.take(mut p: Pack) -> Vec<Vec<u8>> {
+/// The next messages to send, at most `room`. The rest waits.
+pub fn Pack.take(mut p: Pack, room: u64) -> Vec<Vec<u8>> {
+    let some: Vec<Vec<u8>> = []
+    // As long as nothing can leave, the open message may still fill up.
+    if room == 0 { return some }
     p.close()
-    std.mem.take(mut p.ready)
+    for m in p.ready { if some.len() < room { some.push(m.clone()) } }
+    p.ready.drop_front(some.len())
+    some
 }
+
+/// How many messages may be on their way at once. More than a connection holds would end it, and when a
+/// full server connects there is much more to say than that.
+pub const IN_FLIGHT: u64 = 30

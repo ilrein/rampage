@@ -1,4 +1,4 @@
-// The arena's trading messages, which travel as mail on lane 0. The layout is in
+// The arena's own messages, which travel as mail on lane 0. The layout is in
 // examples/arena/game.blood, in the comment above ASK. Gold is a BigInt, as it has 64 bits there.
 
 export const LANE_EVENTS = 0;
@@ -31,6 +31,7 @@ export function decodeEvent(body) {
   const v = new DataView(body.buffer, body.byteOffset, body.length);
   const what = v.getUint8(0);
   if (what === 5 && body.length === 9) return { what: "purse", gold: v.getBigUint64(1, true) };
+  if (what === 6 && body.length === 9) return { what: "where", field: v.getUint32(1, true), fields: v.getUint32(5, true) };
   if (what === 2 && body.length === 31) {
     return {
       what: "table", other: v.getUint32(1, true), revision: v.getBigUint64(5, true),

@@ -241,13 +241,22 @@ pub fn encode_who(ids: [u32], mut out: std.bytes.Bytes) requires ids.len() <= MA
     for id in ids { out.push_u32_le(id) }
 }
 
-/// The names in a `Names` message, by entity id. What is damaged ends the list.
-pub fn read_names(d: [u8]) -> Vec<(u32, Name)> {
-    let all: Vec<(u32, Name)> = []
+/// What others see above someone's head.
+@derive(Copy, Eq)
+pub struct Label {
+    name: Name = Name {},
+    /// Such as their guild. Empty for none.
+    tag: Name = Name {},
+}
+
+/// The labels in a `Names` message, by entity id. What is damaged ends the list.
+pub fn read_names(d: [u8]) -> Vec<(u32, Label)> {
+    let all: Vec<(u32, Label)> = []
     let at: u64 = 1
     while d.len() >= at + 5 {
-        let .Some((name, end)) = Name.read(d, at + 4) else { break }
-        all.push((std.bytes.load_u32_le(d, at), name))
+        let .Some((name, tag_at)) = Name.read(d, at + 4) else { break }
+        let .Some((tag, end)) = Name.read(d, tag_at) else { break }
+        all.push((std.bytes.load_u32_le(d, at), Label { name, tag }))
         at = end
     }
     all

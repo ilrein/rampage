@@ -208,3 +208,34 @@ test "no trading message can trap or make gold" (seed: u64, mut t: std.Tape) {
         assert f.g.gold_of(1) + f.g.gold_of(2) + f.g.gold_of(3) == 300
     }
 }
+
+test "in a row of fields, people keep their gold and come in on the right side" {
+    let places = [std.sys.SocketAddr.localhost(1), std.sys.SocketAddr.localhost(2), std.sys.SocketAddr.localhost(3)]
+    let west = arena.Row.new(places.to_vec(), cluster.Zone.with_holder(1, 5), [7; 32])
+    let middle = arena.Row.new(places.to_vec(), cluster.Zone.with_holder(2, 6), [7; 32])
+    assert west.beyond(0, 100_000) == .None && west.beyond(50_000, 100_000) == .None
+    assert west.beyond(99_500, 100_000) == .Some((2, 2_500))
+    assert middle.beyond(500, 100_000) == .Some((1, 97_500))
+    // Whoever comes in stands clear of the way back.
+    assert middle.beyond(2_500, 100_000) == .None && west.beyond(97_500, 100_000) == .None
+
+    let g = arena.Arena.new(1)
+    g.row.push(move middle)
+    let w = rampage.World.new(100_000, 50_000)
+    let c = cluster.Character { id: 1, x: 2_500, y: 40_000, data: record(99_500, 40_000, 70) }
+    let last = west.zone.depart(c, 2)
+    // The first field no longer lets them in, and the second one does, with everything they own.
+    assert west.zone.admit(1, .Some(last.clone())) == .Elsewhere { zone: 2 }
+    let e = g.join(w, 1, .Some(last))
+    assert e.x == 2_500 && e.y == 40_000 && e.hp == 100 && g.gold_of(1) == 70
+    let again = g.join(w, 1, .Some(g.save(rampage.Entity { character: 1, ..e })))
+    assert again == e && g.gold_of(1) == 70
+}
+
+test "what starts with a slash is an order, not something to shout" {
+    let f = Field.new(2)
+    f.g.message(mut f.w, f.at(1).id, rampage.LANE_CHAT, b"/w Bob hi")
+    assert f.w.mail.len() == 0 && f.g.orders.len() == 1
+    f.g.message(mut f.w, f.at(1).id, rampage.LANE_CHAT, b"hi")
+    assert f.w.mail.len() == 2 && f.g.orders.len() == 1
+}

@@ -123,6 +123,7 @@ pub fn Hall.stored(mut h: Hall, ticket: u64) {
 /// How many people are online.
 pub fn Hall.online(h: Hall) -> u64 { h.people.len() }
 
+/// The guild `who` is in, and their rank.
 pub fn Hall.member(h: Hall, who: u64) -> Option<Member> { h.members.lookup(who) }
 
 /// Game server `zone` said something.
@@ -219,7 +220,7 @@ priv fn Hall.settle(mut h: Hall, d: Due) {
         .Line { who, line } => h.deliver(who, line)
         .Badge { who } => {
             let .Some(p) = h.people.lookup(who) else { return }
-            let guild = if h.members.lookup(who) is .Some(m) { m.guild } else { 0 }
+            let guild = if h.member(who) is .Some(m) { m.guild } else { 0 }
             h.out.push(Out { zone: p.zone, tell: .Badge { who, guild, title: h.title(guild) } })
         }
         .Guild { guild, line } => {
@@ -248,7 +249,7 @@ priv fn Hall.deliver(mut h: Hall, who: u64, line: Line) {
 
 /// Something about `who` that their guild should know.
 priv fn Hall.guild_notice(mut h: Hall, who: u64, text: str) {
-    let .Some(m) = h.members.lookup(who) else { return }
+    let .Some(m) = h.member(who) else { return }
     h.tell_guild(m.guild, Line { kind: NOTICE, name: rampage.Name.of(b""), text: std.bytes.of_str(text) })
 }
 
@@ -307,7 +308,7 @@ priv fn Hall.typed(mut h: Hall, who: u64, p: Person, text: [u8]) {
     let (word, rest) = command(text)
     if word == "/w" || word == "/whisper" || word == "/tell" { return h.whisper(who, p, rest) }
     if word == "/g" {
-        let .Some(m) = h.members.lookup(who) else { return h.notice(who, "You aren't in a guild.") }
+        let .Some(m) = h.member(who) else { return h.notice(who, "You aren't in a guild.") }
         if rest.len() > 0 { h.tell_guild(m.guild, Line { kind: GUILD, name: p.name, text: rest }) }
         return
     }
@@ -356,7 +357,7 @@ priv fn Hall.create(mut h: Hall, who: u64, p: Person, title: [u8]) {
 }
 
 priv fn Hall.invite(mut h: Hall, who: u64, p: Person, target: [u8]) {
-    let .Some(m) = h.members.lookup(who) else { return h.notice(who, "You aren't in a guild.") }
+    let .Some(m) = h.member(who) else { return h.notice(who, "You aren't in a guild.") }
     if m.rank < OFFICER { return h.notice(who, "Only officers and the leader can invite.") }
     let name = rampage.Name.of(target)
     let .Some(other) = h.by_name.lookup(name.folded()) else { return h.notice(who, "Nobody called ${name.text()} is online.") }
@@ -381,7 +382,7 @@ priv fn Hall.accept(mut h: Hall, who: u64, p: Person) {
 }
 
 priv fn Hall.leave(mut h: Hall, who: u64, p: Person) {
-    let .Some(m) = h.members.lookup(who) else { return h.notice(who, "You aren't in a guild.") }
+    let .Some(m) = h.member(who) else { return h.notice(who, "You aren't in a guild.") }
     let size = h.roster(m.guild).len()
     if m.rank == LEADER && size > 1 { return h.notice(who, "Name a new leader first, with /guild lead NAME.") }
     h.discharge(who)
@@ -392,7 +393,7 @@ priv fn Hall.leave(mut h: Hall, who: u64, p: Person) {
 priv fn rank_name(rank: u8) -> str { if rank == LEADER { "leader" } else if rank == OFFICER { "officer" } else { "member" } }
 
 priv fn Hall.list(mut h: Hall, who: u64) {
-    let .Some(m) = h.members.lookup(who) else { return h.notice(who, "You aren't in a guild.") }
+    let .Some(m) = h.member(who) else { return h.notice(who, "You aren't in a guild.") }
     let words: Vec<str> = []
     let more: u64 = 0
     let all = h.roster(m.guild)
@@ -412,7 +413,7 @@ priv fn Hall.list(mut h: Hall, who: u64) {
 
 /// Kicking, and handing out ranks.
 priv fn Hall.rule(mut h: Hall, who: u64, p: Person, what: str, target: [u8]) {
-    let .Some(m) = h.members.lookup(who) else { return h.notice(who, "You aren't in a guild.") }
+    let .Some(m) = h.member(who) else { return h.notice(who, "You aren't in a guild.") }
     let name = rampage.Name.of(target)
     let found: Option<u64> = .None
     for x in h.roster(m.guild) {

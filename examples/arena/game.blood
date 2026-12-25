@@ -40,11 +40,13 @@ priv const CANCEL: u8 = 5
 /// - 3, other u32: the trade is done and stored for good. Zero if they have left since.
 /// - 4, other u32: the trade is off.
 /// - 5, gold u64: what you own now.
+/// - 6, field u32, fields u32: which of the fields in the row this is, the westernmost being 1.
 priv const ASKED: u8 = 1
 priv const TABLE: u8 = 2
 priv const DONE: u8 = 3
 priv const OFF: u8 = 4
 priv const PURSE: u8 = 5
+priv const WHERE: u8 = 6
 
 /// What the arena knows about a character besides their entity.
 @derive(Copy)
@@ -70,12 +72,16 @@ pub struct Arena {
     priv changed: Set<u64>,
     /// Gold on the ground, the oldest first.
     priv drops: Vec<Drop>,
+    /// What players typed that starts with a slash: who, and what. The main loop passes it on.
+    orders: Vec<(u64, Vec<u8>)>,
+    /// Our place among other servers; empty when this arena stands alone.
+    row: Vec<Row>,
 }
 
 pub fn Arena.new(seed: u64) -> Arena {
     Arena {
         dice: seed | 1, near: [], players: Map.new(), newcomers: false, trades: rampage.Trades.new(),
-        changed: Set.new(), drops: [],
+        changed: Set.new(), drops: [], orders: [], row: [],
     }
 }
 
@@ -91,7 +97,10 @@ pub fn Arena.roll(mut g: Arena, n: u64) -> u64 requires n > 0 {
 
 priv fn Arena.place(mut g: Arena, size: i32) -> (i32, i32) {
     let side = size.to_u64() + 1
-    (g.roll(side).to_i32(), g.roll(side).to_i32())
+    let x = g.roll(side).to_i32()
+    let y = g.roll(side).to_i32()
+    // Nobody should wake up on another server.
+    if g.row.len() == 0 { (x, y) } else { (std.num.clamp(x, INSIDE, size - INSIDE), y) }
 }
 
 /// Scatters `count` wolves over the world.
@@ -107,10 +116,17 @@ priv const EARSHOT: i32 = 30_000
 priv const LONGEST_LINE: u64 = 200
 
 impl rampage.Game for Arena {
+    fn admit(mut g: Self, character: u64, saved: Option<Vec<u8>>) -> rampage.Door {
+        if g.row.len() == 0 { return .Enter }
+        g.row[0].admit(character, saved)
+    }
+
     fn join(mut g: Self, w: rampage.World, character: u64, saved: Option<Vec<u8>>) -> rampage.Entity {
         g.newcomers = true
         g.players.insert(character, Player { gold: 0 })
-        if saved is .Some(d) {
+        if saved is .Some(all) {
+            // In a row of fields, the zone library wraps what we save, and knows where they stand.
+            let d = if g.row.len() == 0 { all.clone() } else { unwrapped(all) }
             // Characters from before there was gold have 10 bytes.
             if d.len() == 18 { g.players.insert(character, Player { gold: std.bytes.load_u64_le(d, 10) }) }
             if d.len() == 10 || d.len() == 18 {
@@ -127,12 +143,8 @@ impl rampage.Game for Arena {
     }
 
     fn save(g: Self, e: rampage.Entity) -> Vec<u8> {
-        let d: Vec<u8> = []
-        d.push_u32_le(e.x.to_u32())
-        d.push_u32_le(e.y.to_u32())
-        d.push_u16_le(e.hp)
-        d.push_u64_le(g.gold_of(e.character))
-        d
+        if g.row.len() == 0 { return g.belongings(e) }
+        g.row[0].zone.keep(cluster.Character { id: e.character, x: e.x, y: e.y, data: g.belongings(e) })
     }
 
     /// Trading, or chat: whoever is in earshot hears it, with the speaker's entity id in front.
@@ -140,6 +152,7 @@ impl rampage.Game for Arena {
         if lane == rampage.LANE_EVENTS { g.haggle(mut w, from, bytes) }
         if lane != rampage.LANE_CHAT || bytes.len() == 0 || bytes.len() > LONGEST_LINE { return }
         let .Some(at) = w.find(from) else { return }
+        if bytes[0] == 47 { g.orders.push((w.entities[at].character, bytes.to_vec())); return }
         let line: Vec<u8> = []
         line.push_u32_le(from)
         for b in bytes { line.push(b) }
@@ -207,6 +220,28 @@ impl rampage.Game for Arena {
     }
 }
 
+/// What we store about a player: where they stand, their health and their gold.
+pub fn Arena.belongings(g: Arena, e: rampage.Entity) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(e.x.to_u32())
+    d.push_u32_le(e.y.to_u32())
+    d.push_u16_le(e.hp)
+    d.push_u64_le(g.gold_of(e.character))
+    d
+}
+
+/// What `belongings` made, from inside a zone's record. The record's position wins, as it says where they
+/// come in after a crossing. Empty for someone new.
+priv fn unwrapped(record: [u8]) -> Vec<u8> {
+    let .Some(r) = cluster.Record.decode(record) else { return [] }
+    if r.data.len() < 10 { return [] }
+    let d: Vec<u8> = []
+    d.push_u32_le(r.x.to_u32())
+    d.push_u32_le(r.y.to_u32())
+    for b in r.data[8..] { d.push(b) }
+    d
+}
+
 /// How much gold `character` has.
 pub fn Arena.gold_of(g: Arena, character: u64) -> u64 {
     if g.players.lookup(character) is .Some(p) { p.gold } else { 0 }
@@ -243,6 +278,11 @@ priv fn Arena.greet(mut g: Arena, mut w: rampage.World) {
         if p.entity != 0 { continue }
         g.players.insert(e.character, Player { entity: e.id, ..p })
         g.tell_purse(mut w, e.character)
+        if g.row.len() == 0 { continue }
+        let m: Vec<u8> = [WHERE]
+        m.push_u32_le(g.row[0].zone.id)
+        m.push_u32_le(g.row[0].places.len().to_u32())
+        w.tell(e.id, rampage.LANE_EVENTS, m)
     }
 }
 
@@ -389,7 +429,7 @@ pub fn stride(input: rampage.Input) -> (i32, i32) {
     (dx * SPEED / len, dy * SPEED / len)
 }
 
-/// Arena is one server, so its number is always the same.
+/// The first server's number, and the only one unless there is a row of fields.
 pub const SERVER: u32 = 1
 
 /// A ready client for `character`. A real game asks its login service for the grant, after a password

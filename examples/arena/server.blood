@@ -1,8 +1,16 @@
 /// The game server: `blood run --release arena.server.main -- [PORT] [WOLVES] [METRES]`.
 /// METRES is the side of the field.
+///
+/// For several fields in a row, start a server for each. RAMPAGE_ROW lists where players reach them, from
+/// west to east, such as `127.0.0.1:7777,127.0.0.1:7778`, and RAMPAGE_FIELD says which one this is, from 1.
+/// They share one RAMPAGE_DB, and talk to each other a hundred ports higher.
+///
+/// RAMPAGE_HALL, such as `127.0.0.1:7700`, says where `social.main` runs. It brings guilds and whispers.
 namespace arena.server
 
 priv const REPORT_TICKS: u64 = 100
+/// Beyond this many players, a field lets nobody else walk in.
+priv const CAPACITY: u32 = 3000
 
 /// The number in argument `at`, or `fallback` when it's missing or not a number.
 pub fn number(at: u64, fallback: u64) -> u64 needs { std.sys.Env } {
@@ -27,23 +35,58 @@ pub fn shared_key() -> [u8; 32] needs { std.sys.Env, std.sys.Stdio } fails { Bad
 @derive(Copy, Show)
 pub struct BadKey {}
 
+@derive(Copy, Show)
+priv struct BadPlace {}
+
+/// The addresses in RAMPAGE_ROW, and which of them is ours. None for an arena that stands alone.
+priv fn row_of_fields() -> (Vec<std.sys.SocketAddr>, u32) needs { std.sys.Env } fails { BadPlace } {
+    let places: Vec<std.sys.SocketAddr> = []
+    let .Some(all) = std.sys.Env.var("RAMPAGE_ROW") else { return (places, arena.SERVER) }
+    for one in std.text.split(all, ",") { places.push(place(one)?) }
+    let field = std.num.parse_u64(std.sys.Env.var("RAMPAGE_FIELD") ?? "") ?? 0
+    if field == 0 || field > places.len() { fail BadPlace {} }
+    (places, field.to_u32())
+}
+
+priv fn place(text: str) -> std.sys.SocketAddr fails { BadPlace } {
+    try { std.sys.SocketAddr.parse(text)? } catch { _ => fail BadPlace {} }
+}
+
+priv fn open_socket(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
 priv fn serve()
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, store.Store,
     }
-    fails { std.sys.IoError, std.os.Errno, BadKey } {
-    let port = number(0, 7777).to_u16()
+    fails { std.sys.IoError, std.os.Errno, BadKey, BadPlace } {
+    let key = shared_key()?
+    let (places, field) = row_of_fields()?
+    let alone = places.len() == 0
+    let port = if alone { number(0, 7777).to_u16() } else { places[field.to_u64() - 1].port() }
     let metres = std.num.clamp(number(2, 1000), 10, 100_000).to_i32()
-    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))?
+    let fd = open_socket(port)?
     defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true)?
+    // To the other fields, and to the hall. Without those, nobody uses them.
+    let back = open_socket(if alone { 0 } else { port + 100 })?
+    defer std.sys.Net.close_quiet(move back)
+    let line = open_socket(0)?
+    defer std.sys.Net.close_quiet(move line)
+    let hall: Option<std.sys.SocketAddr> = if std.sys.Env.var("RAMPAGE_HALL") is .Some(h) { .Some(place(h)?) } else { .None }
+    let front = social.Front.new(hall, key, field)
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move signals) ?? () }
     let server = rampage.Server.new(
-        arena.Arena.new(std.sys.Clock.now()), shared_key()?, arena.SERVER, rampage.Config { world_size: metres * 1000 },
+        arena.Arena.new(std.sys.Clock.now()), key, field, rampage.Config { world_size: metres * 1000 },
     )?
+    if !alone { server.game.row.push(arena.Row.new(move places, cluster.Zone.new(field)?, key)) }
     server.game.populate(mut server.world, number(1, 1000))
     std.sys.Stdio.eprintln("arena: listening on UDP port $port. Ctrl-C saves everyone and stops.")
+    let hall_up = false
     let before = server.stats
     let began = std.sys.Clock.now()
     let saver = store.Saver.new()
@@ -56,6 +99,18 @@ priv fn serve()
         let result = try {
             while (std.sys.Signals.try_recv(signals) ?? .None) is .None {
                 clock.turn(mut server, fd, saver)?
+                if !alone {
+                    let now = std.sys.Clock.now()
+                    let players = server.players().to_u32()
+                    server.game.row[0].gossip(back, now, std.sys.Clock.wall().ns.to_u64(), players, CAPACITY)
+                    arena.hand_over(mut server)
+                }
+                let typed = std.mem.take(mut server.game.orders)
+                front.turn(mut server, line, std.sys.Clock.now(), rampage.unix_now(), move typed)
+                if front.is_up() != hall_up {
+                    hall_up = front.is_up()
+                    std.sys.Stdio.eprintln(if hall_up { "arena: guilds and whispers work" } else { "arena: lost the hall, trying again" })
+                }
                 if server.world.tick.to_u64() % REPORT_TICKS != 0 { continue }
                 let now = std.sys.Clock.now()
                 let ms = std.num.max((now - began) / 1_000_000, 1)
@@ -67,6 +122,7 @@ priv fn serve()
                 began = now
             }
         }
+        front.close(line)
         let saved = server.finish(fd, saver)
         worker.join_ok()
         std.sys.Stdio.eprintln(if saved { "arena: everyone is saved" } else { "arena: gave up on the database; some progress is lost" })
@@ -81,6 +137,7 @@ priv fn run() -> u8
     } {
     try { serve()?; 0 } catch {
         std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("arena: $path: $kind"); 1 }
+        BadPlace {} => { std.sys.Stdio.eprintln("arena: RAMPAGE_ROW is like 127.0.0.1:7777,127.0.0.1:7778, RAMPAGE_FIELD is 1 for the first of those, and RAMPAGE_HALL is like 127.0.0.1:7700"); 1 }
         BadKey {} => { std.sys.Stdio.eprintln("arena: RAMPAGE_KEY must be 64 hex digits, from `openssl rand -hex 32`"); 1 }
         std.os.Errno { .. } => { std.sys.Stdio.eprintln("arena: no random bytes from the system"); 1 }
     }

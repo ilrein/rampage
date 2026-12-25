@@ -174,6 +174,13 @@ pub fn Server.tick_hz<G: Game>(s: Server<G>) -> u16 { s.config.tick_hz }
 /// it tells two stays of the same character apart.
 pub fn Server.version_of<G>(s: Server<G>, character: u64) -> u64 { s.books.version_of(character) }
 
+/// How many messages the player who controls `entity` hasn't acknowledged yet. A game with a lot to say
+/// can wait for this to go down, as a player who lets too much pile up is disconnected.
+pub fn Server.unheard<G>(s: Server<G>, entity: u32) -> u64 {
+    let .Some(i) = s.by_entity.lookup(entity) else { return 0 }
+    s.sessions[i].mail.waiting()
+}
+
 pub fn Server.players<G>(s: Server<G>) -> u64 { s.sessions.len() }
 
 priv fn Server.waiting_for<G>(s: Server<G>, character: u64) -> Option<u64> {
@@ -352,10 +359,13 @@ priv fn Server.introduce<G>(mut s: Server<G>, fd: std.os.Fd, i: u64) needs { std
     s.msg.push_byte(MSG_NAMES)
     for k in 0..(s.plain.len() - 1) / 4 {
         let id = std.bytes.load_u32_le(s.plain, 1 + k * 4)
-        let name = s.world.name_of(id)
-        if name.is_empty() { continue }
+        let label = s.world.label(id)
+        if label.name.is_empty() { continue }
+        // The rest doesn't fit. They'll ask again.
+        if s.msg.len() > MAX_PAYLOAD - 4 - 2 * (1 + MAX_NAME) { break }
         s.msg.push_u32_le(id)
-        name.push(mut s.msg)
+        label.name.push(mut s.msg)
+        label.tag.push(mut s.msg)
     }
     if s.msg.len() > 1 { s.sessions[i].post(fd, s.msg, mut s.tx) }
 }

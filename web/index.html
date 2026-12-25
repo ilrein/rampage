@@ -14,12 +14,13 @@
   <div id="health" role="meter" aria-label="Health" aria-valuemin="0" aria-valuemax="100"><i></i></div>
   <p><b id="hp">100</b> health <span id="purse"><b id="gold">0</b> gold</span></p>
   <p id="place"></p>
+  <p id="guild" hidden></p>
 </section>
 
 <p id="line" hidden></p>
 <section id="chat" hidden>
   <ol id="log" aria-live="polite" aria-label="Chat"></ol>
-  <form id="say"><input id="words" maxlength="200" autocomplete="off" enterkeyhint="send" placeholder="Press Enter to talk" aria-label="Say something"></form>
+  <form id="say"><input id="words" maxlength="200" autocomplete="off" enterkeyhint="send" placeholder="Press Enter to talk, or type /help" aria-label="Say something"></form>
 </section>
 <section id="asked" class="card" hidden>
   <p id="asker"></p>

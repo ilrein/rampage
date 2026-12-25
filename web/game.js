@@ -1,6 +1,7 @@
 // The arena in a browser: reads the keys, asks the server to move, and draws what it answers.
-import { BYE, Session, encodeHello } from "./protocol.js";
+import { BYE, MAX_WHO, Session, encodeHello } from "./protocol.js";
 import { LANE_EVENTS, decodeEvent, encodeAccept, encodeAsk, encodeCancel, encodeConfirm, encodeOffer } from "./trade.js";
+import { LANE_SOCIAL, decodeSocial } from "./social.js";
 import { Trail, Walker } from "./motion.js";
 
 const PLAYER = 1, WOLF = 2, GOLD = 3, ATTACK = 1;
@@ -10,6 +11,9 @@ const REACH = 2; // metres, as in examples/arena/game.blood
 const LANE_CHAT = 1;
 const LONGEST_LINE = 200; // bytes, as in the arena
 const VIEW = 40; // metres the server shows around a player
+/** Metres of a field that lie in the next one too, as in examples/arena/fields.blood: the way across is
+ * from 2.5 to 1 metre before a side, and whoever takes it comes in 2.5 metres from the other. */
+const OVERLAP = 3.5;
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("field");
@@ -20,7 +24,15 @@ const walker = new Walker();
 const flashes = new Map(); // entity id -> when it was last hurt
 const facing = new Map(); // entity id -> angle
 const sayings = new Map(); // entity id -> what they last said, and when
+const labels = new Map(); // entity id -> what they are called, their guild, and when we heard
+let askedNames = 0;
 let me = null;
+/** Which field of the row we are on, of how many, and its side in metres. */
+let field = 1, fields = 1, side = 0;
+/** The field we are on our way to. */
+let nextField = 1;
+/** When we set off to another server; 0 once we are there. */
+let crossing = 0;
 let ping = null;
 const sentAt = new Map(); // input number -> when it was sent
 
@@ -79,7 +91,7 @@ async function connect() {
   const mine = new WebSocket(`${scheme}//${location.host}/ws`);
   socket = mine;
   mine.binaryType = "arraybuffer";
-  session = new Session((message) => { if (mine.readyState === WebSocket.OPEN) mine.send(message); }, { snapshot: onSnapshot, mail: onMail });
+  session = new Session((message) => { if (mine.readyState === WebSocket.OPEN) mine.send(message); }, { snapshot: onSnapshot, mail: onMail, names: onNames, moved: onMoved });
   mine.onopen = () => { opened = performance.now(); trouble = ""; mine.send(encodeHello(hello)); };
   mine.onmessage = (e) => {
     session.receive(e.data, performance.now());
@@ -118,6 +130,7 @@ async function enter(as, path) {
   }
   who = as;
   me = null;
+  crossing = 0;
   retry = 500;
   trouble = "";
   document.activeElement?.blur(); // so that keys walk
@@ -129,7 +142,42 @@ $("signup").addEventListener("click", () => { if ($("door").reportValidity()) en
 $("guest").addEventListener("click", () => enter({ guest: true }));
 $("again").addEventListener("click", () => { session.why = null; connect(); });
 
+/** The game goes on at another server. Until it does, we keep looking at the last thing we saw. */
+function onMoved() {
+  if (!me) return;
+  crossing = performance.now();
+  nextField = field + (me.x / 1000 > side / 2 ? 1 : -1); // it will tell us for sure in a moment
+}
+
+/** Whether to show the game: while we play, and in the blink of an eye between two servers. */
+const inside = (now) => me !== null && (session?.phase === "playing" || (session?.phase === "joining" && crossing > 0 && now - crossing < 3000));
+
+function onNames(all) {
+  const at = performance.now();
+  for (const { id, name, tag } of all) labels.set(id, { name, tag, at });
+}
+
+/** Asks for the names we don't know, and now and then for the others, as guilds change. */
+function askNames(now) {
+  if (session?.phase !== "playing" || !trail.newest() || now - askedNames < 300) return;
+  const ids = trail.newest().seen
+    .filter((e) => e.kind === PLAYER && !(now - labels.get(e.id)?.at < 5000))
+    .map((e) => e.id).slice(0, MAX_WHO);
+  if (!ids.length) return;
+  askedNames = now;
+  session.who(ids);
+}
+
 function onSnapshot(snap) {
+  if (crossing) {
+    crossing = 0;
+    field = nextField;
+    me = null;
+    trail.clear();
+    walker.clear();
+    for (const map of [labels, flashes, facing, sayings, sentAt]) map.clear();
+  }
+  side = session.size / 1000;
   const mine = snap.seen.find((e) => e.id === session.entity);
   const before = new Map(trail.newest()?.seen.map((e) => [e.id, e]));
   for (const e of snap.seen) if (before.has(e.id) && e.hp < before.get(e.id).hp) flashes.set(e.id, snap.now);
@@ -162,6 +210,7 @@ function step() {
     if (seq === 1) sentAt.clear(); // joined afresh
     if (seq !== null) { tapped = false; sentAt.set(seq, now); walker.tickMs = 1000 / session.tickHz; walker.size = session.size; walker.step(seq, input, now); }
   }
+  askNames(now);
   showStatus(now);
 }
 
@@ -169,26 +218,53 @@ function step() {
 
 function onMail(lane, body) {
   if (lane === LANE_EVENTS) return onEvent(decodeEvent(body));
+  if (lane === LANE_SOCIAL) return onSocial(decodeSocial(body));
   if (lane !== LANE_CHAT || body.length < 5) return;
   const id = new DataView(body.buffer, body.byteOffset).getUint32(0, true);
   const text = new TextDecoder().decode(body.subarray(4));
   sayings.set(id, { text, at: performance.now() });
+  addLine("", nameOf(id), text, id === session.entity);
+}
+
+function addLine(kind, from, text, mine = false) {
   const line = document.createElement("li");
-  const who = document.createElement("b");
-  who.textContent = nameOf(id);
-  if (id === session.entity) who.className = "you";
-  line.append(who, " ", text);
+  line.className = kind;
+  if (from) {
+    const who = document.createElement("b");
+    who.textContent = from;
+    if (mine) who.className = "you";
+    line.append(who, " ");
+  }
+  line.append(text);
   $("log").append(line);
   while ($("log").children.length > 50) $("log").firstChild.remove();
   $("log").scrollTop = $("log").scrollHeight;
 }
 
-/** The server has no names yet, so everyone goes by a number. */
-const nameOf = (id) => id === session.entity ? "You" : `Player ${id}`;
+/** Who last whispered to us, for /r. */
+let whisperer = "";
+let guild = "";
+
+function onSocial(m) {
+  if (!m) return;
+  if (m.kind === "badge") { guild = m.name; if (me) labels.delete(me.id); }
+  if (m.kind === "whisper") { whisperer = m.name; addLine("whisper", `${m.name} whispers`, m.text); }
+  if (m.kind === "whispered") addLine("whisper", `To ${m.name}`, m.text);
+  if (m.kind === "guild") addLine("guild", `[Guild] ${m.name}`, m.text);
+  if (m.kind === "notice") addLine("notice", "", m.text);
+}
+
+const nameOf = (id) => id === session.entity ? "You" : labels.get(id)?.name ?? `Player ${id}`;
 
 $("say").addEventListener("submit", (e) => {
   e.preventDefault();
-  const bytes = new TextEncoder().encode($("words").value.trim());
+  if (session?.phase !== "playing") return; // between two servers: a moment later it works
+  let words = $("words").value.trim();
+  if (/^\/r(\s|$)/i.test(words)) {
+    if (!whisperer) return toast("Nobody has whispered to you yet");
+    words = `/w ${whisperer}${words.slice(2)}`;
+  }
+  const bytes = new TextEncoder().encode(words);
   if (bytes.length > LONGEST_LINE) return toast("That’s too long to shout");
   if (bytes.length) session.mail(LANE_CHAT, bytes);
   $("words").value = "";
@@ -217,6 +293,10 @@ const send = (body) => session.mail(LANE_EVENTS, body);
 function onEvent(e) {
   if (!e) return;
   if (e.what === "purse") purse = e.gold;
+  if (e.what === "where") {
+    fields = e.fields;
+    if (crossing) nextField = e.field; else field = e.field;
+  }
   // The first to ask stays on screen: another name must not slip under the button.
   if (e.what === "asked" && !table && !asker) {
     asker = { id: e.other, at: performance.now() };
@@ -309,7 +389,7 @@ function readInput() {
 }
 
 addEventListener("keydown", (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey || session?.phase !== "playing") return;
+  if (e.ctrlKey || e.metaKey || e.altKey || !inside(performance.now())) return;
   if (e.code === "Enter" && !$("chat").hidden) { e.preventDefault(); $("words").focus(); return; }
   if (!KEYS[e.code] && e.code !== "Space") return;
   e.preventDefault();
@@ -361,7 +441,7 @@ if (touch) $("words").placeholder = "Say something";
 
 function showStatus(now) {
   showTrade(now);
-  const playing = session?.phase === "playing" && me !== null;
+  const playing = inside(now);
   $("cover").hidden = playing;
   $("chat").hidden = !playing;
   $("again").hidden = who === null || session?.why !== BYE.ELSEWHERE;
@@ -386,7 +466,9 @@ function showStatus(now) {
   $("health").classList.toggle("low", hp <= 0.3);
   $("health").setAttribute("aria-valuenow", me.hp);
   $("hp").textContent = me.hp;
-  $("place").textContent = `${Math.round(me.x / 1000)} m east, ${Math.round(me.y / 1000)} m south`;
+  $("guild").hidden = !guild;
+  $("guild").textContent = guild;
+  $("place").textContent = `${fields > 1 ? `Server ${field} of ${fields} · ` : ""}${Math.round(me.x / 1000 + shift())} m east, ${Math.round(me.y / 1000)} m south`;
   const others = trail.newest().seen.filter((e) => e.kind !== GOLD).length - 1;
   $("line").textContent = `${others} nearby${ping === null ? "" : ` · ${Math.round(ping)} ms`}`;
 }
@@ -415,7 +497,32 @@ function grain(x, y, salt) {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-function drawGround(cx, cy, edge) {
+/** How far east of the first field this one starts. Fields overlap, so that the way across is seamless. */
+const shift = () => fields > 1 ? (field - 1) * (side - OVERLAP) : 0;
+
+/** The border between two servers: a band of light. */
+function drawBorders(x0, now) {
+  for (let f = 1; f < fields; f++) {
+    const left = (f * (side - OVERLAP) + 1 - x0) * scale, w = (OVERLAP - 2) * scale;
+    if (left > width || left + w < 0) continue;
+    const glow = g.createLinearGradient(left - w, 0, left + 2 * w, 0);
+    glow.addColorStop(0, "#7cc8e600");
+    glow.addColorStop(0.5, "#7cc8e666");
+    glow.addColorStop(1, "#7cc8e600");
+    g.fillStyle = glow;
+    g.fillRect(left - w, 0, 3 * w, height);
+    g.fillStyle = "#d6f1fb";
+    for (let i = 0; i < 40; i++) { // sparks that rise
+      const y = height - (now * (0.02 + grain(i, f, 5) * 0.05) + grain(i, f, 6) * height) % height;
+      g.globalAlpha = 0.3 + 0.6 * grain(i, f, 7);
+      g.fillRect(left + grain(i, f, 8) * w, y, 2, 6);
+    }
+    g.globalAlpha = 1;
+  }
+}
+
+function drawGround(cx, cy) {
+  const edge = side, east = side + (fields - 1) * (side - OVERLAP);
   const x0 = cx - width / 2 / scale, y0 = cy - height / 2 / scale;
   const x1 = cx + width / 2 / scale, y1 = cy + height / 2 / scale;
   g.fillStyle = "#23372f";
@@ -426,7 +533,7 @@ function drawGround(cx, cy, edge) {
   for (let ty = Math.floor(y0 / TILE); ty * TILE < y1; ty++) {
     for (let tx = Math.floor(x0 / TILE); tx * TILE < x1; tx++) {
       const px = (tx * TILE - x0) * scale, py = (ty * TILE - y0) * scale;
-      const outside = tx < 0 || ty < 0 || tx * TILE >= edge || ty * TILE >= edge; // beyond the world's edge
+      const outside = tx < 0 || ty < 0 || tx * TILE >= east || ty * TILE >= edge; // beyond the world's edge
       if (outside || (tx + ty) % 2) {
         g.fillStyle = outside ? "#14211c" : "#263c33";
         g.fillRect(px, py, size + 1, size + 1);
@@ -479,7 +586,7 @@ function drawGold(e, x, y) {
 
 function drawEntity(e, x, y, now) {
   const hurt = now - (flashes.get(e.id) ?? -Infinity) < 120;
-  const mine = e.id === session.entity;
+  const mine = e.id === me.id;
   g.save();
   g.translate(x, y);
   g.scale(scale, scale); // one unit is a metre
@@ -523,6 +630,29 @@ function drawEntity(e, x, y, now) {
   }
 }
 
+/** What someone is called, and their guild below it. */
+function drawLabel(id, x, y) {
+  const label = labels.get(id);
+  if (!label) return;
+  g.textAlign = "center";
+  g.textBaseline = "bottom";
+  g.lineWidth = 3;
+  g.lineJoin = "round";
+  g.strokeStyle = "#14211ccc";
+  const write = (text, font, color, top) => {
+    g.font = font;
+    g.strokeText(text, x, top);
+    g.fillStyle = color;
+    g.fillText(text, x, top);
+  };
+  let top = y - 1.4 * scale;
+  if (label.tag) {
+    write(`‹${label.tag}›`, "600 11px ui-rounded, system-ui, sans-serif", "#9fdc8c", top);
+    top -= 13;
+  }
+  write(label.name, "700 13px ui-rounded, system-ui, sans-serif", id === me.id ? "#f4b942" : "#f1ecd9", top);
+}
+
 function drawSaying(id, x, y, now) {
   const said = sayings.get(id);
   if (!said) return;
@@ -530,7 +660,7 @@ function drawSaying(id, x, y, now) {
   if (left <= 0) { sayings.delete(id); return; }
   const text = said.text.length > 40 ? `${said.text.slice(0, 39)}…` : said.text;
   g.font = "600 14px ui-rounded, system-ui, sans-serif";
-  const w = g.measureText(text).width + 20, top = y - 1.4 * scale - 34;
+  const w = g.measureText(text).width + 20, top = y - 1.4 * scale - 62;
   g.globalAlpha = Math.min(1, left / 500);
   g.fillStyle = "#f1ecd9";
   g.beginPath();
@@ -567,7 +697,8 @@ function draw() {
   const now = performance.now();
   const eye = walker.at(now);
   const cx = eye.x / 1000, cy = eye.y / 1000;
-  drawGround(cx, cy, session.size / 1000 || Infinity);
+  drawGround(cx + shift(), cy);
+  drawBorders(cx + shift() - width / 2 / scale, now);
   const place = (e) => [(e.x / 1000 - cx) * scale + width / 2, (e.y / 1000 - cy) * scale + height / 2];
   const everyone = trail.at(now, session.tickHz);
   const shown = new Set();
@@ -575,7 +706,7 @@ function draw() {
   for (const e of everyone.sort((a, b) => a.y - b.y)) {
     shown.add(e.id);
     if (e.kind === GOLD) continue;
-    if (e.id === session.entity) continue;
+    if (e.id === me.id) continue;
     turn(e.id, e.vx, e.vy);
     drawEntity(e, ...place(e), now);
   }
@@ -583,9 +714,11 @@ function draw() {
   turn(me.id, input.dx, input.dy);
   if (input.buttons & ATTACK) drawStrike(width / 2, height / 2, now);
   drawEntity({ ...me, x: eye.x, y: eye.y }, width / 2, height / 2, now);
+  for (const e of everyone) if (e.id !== me.id && e.kind === PLAYER) drawLabel(e.id, ...place(e));
+  drawLabel(me.id, width / 2, height / 2);
   for (const e of everyone) if (e.id !== me.id) drawSaying(e.id, ...place(e), now); // above every body
   drawSaying(me.id, width / 2, height / 2, now);
-  for (const map of [facing, flashes, sayings]) for (const id of map.keys()) if (!shown.has(id) && id !== me.id) map.delete(id);
+  for (const map of [facing, flashes, sayings, labels]) for (const id of map.keys()) if (!shown.has(id) && id !== me.id) map.delete(id);
 }
 
 resize();

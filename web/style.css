@@ -5,6 +5,7 @@
   --shade: #14211ccc;
   --you: #f4b942;
   --hurt: #e5533d;
+  --guild: #9fdc8c;
   color-scheme: dark;
   font: 500 15px/1.4 ui-rounded, "SF Pro Rounded", "Nunito", system-ui, sans-serif;
 }
@@ -25,6 +26,8 @@ canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
 #health i { display: block; height: 100%; width: 100%; background: var(--you); transform-origin: left; transition: transform .15s, background .15s; }
 #health.low i { background: var(--hurt); }
 #place { color: var(--quiet); text-align: right; }
+
+#guild { grid-column: 1 / -1; color: var(--guild); }
 
 #purse { margin-left: 10px; }
 #purse b { color: var(--you); }
@@ -69,11 +72,14 @@ canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
 #door #trouble { grid-column: 1 / -1; font-size: 14px; color: #ff9d8a; }
 #trouble:empty { display: none; }
 
-#chat { position: fixed; left: max(20px, env(safe-area-inset-left)); bottom: max(20px, env(safe-area-inset-bottom)); width: 300px; }
-#log { max-height: 168px; margin: 0 0 8px; padding: 0 4px; overflow: hidden; list-style: none; text-shadow: 0 1px 3px #000c; }
+#chat { position: fixed; left: max(20px, env(safe-area-inset-left)); bottom: max(20px, env(safe-area-inset-bottom)); width: 340px; }
+#log { max-height: 190px; margin: 0 0 8px; padding: 0 4px; overflow: hidden; list-style: none; text-shadow: 0 1px 3px #000c; }
 #log li { overflow-wrap: anywhere; }
 #log b { color: #7cc8e6; }
 #log b.you { color: var(--you); }
+#log .guild, #log .guild b { color: var(--guild); }
+#log .whisper, #log .whisper b { color: #d7a8f0; }
+#log .notice { color: var(--quiet); }
 #words { width: 100%; padding: 9px 12px; border: 0; border-radius: 8px; background: var(--shade); color: var(--ink); font: inherit; font-size: 16px; user-select: text; -webkit-user-select: text; }
 #words::placeholder { color: var(--quiet); }
 :focus-visible { outline: 2px solid var(--you); outline-offset: 1px; }
@@ -83,7 +89,7 @@ canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
 }
 
 #keys {
-  position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); white-space: nowrap;
+  position: fixed; right: 20px; bottom: 20px; white-space: nowrap;
   padding: 8px 14px; border-radius: 10px; background: var(--shade); color: var(--quiet); transition: opacity .6s;
 }
 #keys.done { opacity: 0; }
