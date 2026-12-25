@@ -1,0 +1,80 @@
+/// The rules that keep a character in exactly one zone. A zone here does no I/O and keeps no list:
+/// it reads and writes the records that something else loads and saves.
+///
+/// 1. The stored record names the zone, and only that zone admits the character.
+/// 2. A zone spawns a character only after saving the `claim` it got from `admit`. That uses up the
+///    version number, so any older save still on its way, from here or elsewhere, is refused.
+/// 3. A character that departs is frozen until its last save is known to be stored. Only then is the
+///    player told where to go.
+///
+/// The store must refuse a save whose version isn't the stored one plus 1. None of this proves who
+/// the player is: check their login first.
+namespace cluster
+
+@derive(Copy)
+pub struct Zone {
+    id: u32,
+    /// Random per process. Without it, two servers that both think they are this zone would write
+    /// the same claim, and the store takes the second for a repeat of the first.
+    priv holder: u64,
+}
+
+@derive(Eq, Show)
+pub enum Arrival {
+    /// Save `claim` as the character's next version. Once it is stored, spawn `character`. If it is
+    /// refused, load the record and ask again.
+    Here { character: Character, claim: Vec<u8> },
+    /// There is no record. Save `Zone.keep` of a new character, in whichever zone new players
+    /// start, and spawn it once that is stored.
+    New,
+    /// It is in another zone. Send the player there.
+    Elsewhere { zone: u32 },
+    /// The record can't be read. Trying again won't help.
+    Unreadable,
+}
+
+pub fn Zone.new(id: u32) -> Zone needs { std.sys.Random } fails { std.os.Errno } {
+    // Hashing nothing under a random key is a random number; 0 is taken by "nobody".
+    let key = std.crypto.SipKey.random()?
+    Zone { id, holder: std.num.max(key.hash24([]), 1) }
+}
+
+/// Decides about a player who connected here, by the stored bytes of their character.
+pub fn Zone.admit(z: Zone, character: u64, stored: Option<Vec<u8>>) -> Arrival {
+    let .Some(data) = stored else { return .New }
+    let .Some(record) = Record.decode(data) else { return .Unreadable }
+    if record.zone != z.id { return .Elsewhere { zone: record.zone } }
+    let c = Character { id: character, x: record.x, y: record.y, data: record.data.clone() }
+    .Here { claim: z.keep(c), character: move c }
+}
+
+/// The bytes to store for a character that stays.
+pub fn Zone.keep(z: Zone, c: Character) -> Vec<u8> {
+    Record { zone: z.id, holder: z.holder, x: c.x, y: c.y, data: c.data.clone() }.encode()
+}
+
+/// The bytes to store for a character that leaves for zone `to`, where it will stand at its `x` and
+/// `y`. To log a player out, let them depart to the zone they are already in.
+pub fn Zone.depart(_z: Zone, c: Character, to: u32) -> Vec<u8> {
+    Record { zone: to, holder: 0, x: c.x, y: c.y, data: c.data.clone() }.encode()
+}
+
+@derive(Eq, Show)
+pub enum Crossing {
+    /// Not standing in a gate.
+    Stay,
+    /// The zone behind the gate is down or full. The player stays here and plays on.
+    Closed { zone: u32 },
+    /// Freeze the character and store `last`. Once it is stored, remove the character and point the
+    /// player at `zone`, whose address is in the directory.
+    Go { zone: u32, last: Vec<u8> },
+}
+
+/// Call it for a player who may be in a gate. `c` is the character as it is now.
+pub fn Zone.cross(z: Zone, atlas: Atlas, d: Directory, c: Character, now_ns: u64) -> Crossing {
+    let .Some(gate) = atlas.gate_at(z.id, c.x, c.y) else { return .Stay }
+    let .Some(next) = d.find(gate.to, now_ns) else { return .Closed { zone: gate.to } }
+    if next.is_full() { return .Closed { zone: gate.to } }
+    let arriving = Character { id: c.id, x: gate.to_x, y: gate.to_y, data: c.data.clone() }
+    .Go { zone: gate.to, last: z.depart(arriving, gate.to) }
+}
