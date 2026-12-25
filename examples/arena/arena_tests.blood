@@ -1,0 +1,210 @@
+/// Gold in the arena: found, kept and traded, without a network.
+namespace arena.tests
+
+priv struct Field {
+    g: arena.Arena,
+    w: rampage.World,
+}
+
+/// A field with players 1 to `count` a metre apart, each owning 100 gold.
+priv fn Field.new(count: u64) -> Field {
+    let f = Field { g: arena.Arena.new(1), w: rampage.World.new(1_000_000, 100_000) }
+    for c in 1..=count {
+        let e = f.g.join(f.w, c, .Some(record(500_000 + c.to_i32() * 1000, 500_000, 100)))
+        let _ = f.w.spawn(rampage.Entity { character: c, ..e })
+    }
+    f.step()
+    f.w.mail.clear()
+    f
+}
+
+priv fn record(x: i32, y: i32, gold: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(x.to_u32())
+    d.push_u32_le(y.to_u32())
+    d.push_u16_le(100)
+    d.push_u64_le(gold)
+    d
+}
+
+/// One tick, as the server runs it.
+priv fn Field.step(mut f: Field) {
+    f.w.tick += 1
+    f.g.tick(mut f.w)
+    f.w.reindex()
+}
+
+priv fn Field.at(f: Field, character: u64) -> rampage.Entity {
+    for e in f.w.entities { if e.character == character { return e } }
+    rampage.Entity {}
+}
+
+priv fn Field.place(mut f: Field, character: u64, x: i32) {
+    for e in mut f.w.entities { if e.character == character { e.x = x } }
+}
+
+priv fn Field.says(mut f: Field, character: u64, bytes: [u8]) {
+    f.g.message(mut f.w, f.at(character).id, rampage.LANE_EVENTS, bytes)
+}
+
+priv fn about(what: u8, id: u32) -> Vec<u8> {
+    let d: Vec<u8> = [what]
+    d.push_u32_le(id)
+    d
+}
+
+priv fn number(what: u8, n: u64) -> Vec<u8> {
+    let d: Vec<u8> = [what]
+    d.push_u64_le(n)
+    d
+}
+
+/// The newest message of kind `what` to `character`, and nothing older.
+priv fn Field.heard(f: Field, character: u64, what: u8) -> Option<Vec<u8>> {
+    let id = f.at(character).id
+    let last: Option<Vec<u8>> = .None
+    for m in f.w.mail {
+        if m.to == id && m.lane == rampage.LANE_EVENTS && m.bytes[0] == what { last = .Some(m.bytes.clone()) }
+    }
+    last
+}
+
+/// The revision `character` was last shown.
+priv fn Field.revision(f: Field, character: u64) -> u64 {
+    if f.heard(character, 2) is .Some(m) { std.bytes.load_u64_le(m, 5) } else { 0 }
+}
+
+priv fn Field.sit_down(mut f: Field) {
+    f.says(1, about(1, f.at(2).id))
+    assert f.heard(2, 1) == .Some(about(1, f.at(1).id))
+    f.says(2, about(2, f.at(1).id))
+    f.step()
+}
+
+test "two players trade gold, and hear of it only once it is stored" {
+    let f = Field.new(2)
+    f.sit_down()
+    f.says(1, number(3, 30))
+    f.says(2, number(3, 5))
+    f.step()
+    let shown = about(2, f.at(1).id)
+    for n in [f.revision(2), 5u64, 30u64] { shown.push_u64_le(n) }
+    shown.push(0)
+    shown.push(0)
+    assert f.heard(2, 2) == .Some(move shown)
+    f.says(1, number(4, f.revision(1)))
+    assert f.w.trades.len() == 0
+    f.says(2, number(4, f.revision(2)))
+    assert f.g.gold_of(1) == 75 && f.g.gold_of(2) == 125
+    assert f.w.trades == [(f.at(1).id, f.at(2).id)]
+    f.step()
+    assert f.heard(1, 3) is .None && f.heard(1, 5) is .None
+    f.g.traded(mut f.w, 1, 2)
+    assert f.heard(1, 3) == .Some(about(3, f.at(2).id)) && f.heard(2, 3) is .Some(_)
+    assert f.heard(1, 5) == .Some(number(5, 75)) && f.heard(2, 5) == .Some(number(5, 125))
+    // They can trade again.
+    for _ in 0..20 { f.step() }
+    f.w.mail.clear()
+    f.sit_down()
+    assert f.heard(1, 2) is .Some(_)
+}
+
+test "nobody can offer more than they own, or change an offer after a yes" {
+    let f = Field.new(2)
+    f.sit_down()
+    f.says(1, number(3, 100))
+    f.step()
+    let seen = f.revision(2)
+    f.says(1, number(3, 101))
+    f.step()
+    assert f.revision(2) == seen
+    f.says(2, number(4, seen))
+    f.says(1, number(3, 0))
+    f.step()
+    f.says(1, number(4, f.revision(1)))
+    f.says(2, number(4, seen))
+    assert f.g.gold_of(1) == 100 && f.w.trades.len() == 0
+}
+
+test "walking away or leaving calls a trade off" {
+    let f = Field.new(2)
+    f.place(2, 600_000)
+    f.says(1, about(1, f.at(2).id))
+    assert f.heard(2, 1) is .None
+    f.place(2, 502_000)
+    for _ in 0..20 { f.step() }
+    f.sit_down()
+    f.place(2, 600_000)
+    f.says(1, number(4, f.revision(1)))
+    assert f.heard(1, 4) is .Some(_) && f.heard(2, 4) is .Some(_)
+    f.place(2, 502_000)
+    for _ in 0..20 { f.step() }
+    f.w.mail.clear()
+    f.sit_down()
+    let gone = f.at(1).id
+    f.w.despawn(gone)
+    f.g.left(mut f.w, 1)
+    assert f.heard(2, 4) == .Some(about(4, gone))
+}
+
+test "asking over and over reaches the other once a second" {
+    let f = Field.new(2)
+    for _ in 0..40 {
+        for _ in 0..16 { f.says(1, about(1, f.at(2).id)) }
+        f.step()
+    }
+    assert f.w.mail.len() == 2
+}
+
+test "a dead wolf leaves gold for whoever is near" {
+    let f = Field.new(2)
+    let e = f.at(2)
+    let _ = f.w.spawn(rampage.Entity { kind: arena.WOLF, hp: 0, x: e.x, y: e.y + 1000 })
+    f.w.reindex()
+    f.step()
+    f.step()
+    let found = f.g.gold_of(2) - 100
+    assert found >= 5 && found <= 15 && f.g.gold_of(1) == 100
+    assert f.heard(2, 5) == .Some(number(5, 100 + found))
+    // The wolf is back somewhere else, and the gold is off the ground.
+    assert f.w.entities.len() == 3
+}
+
+test "gold nobody picks up is gone in the end" {
+    let f = Field.new(0)
+    let _ = f.w.spawn(rampage.Entity { kind: arena.WOLF, hp: 0 })
+    f.step()
+    assert f.w.entities.len() == 2
+    for _ in 0..600 { f.step() }
+    assert f.w.entities.len() == 1
+}
+
+test "gold is saved, and characters from before gold still load" {
+    let f = Field.new(1)
+    let saved = f.g.save(f.at(1))
+    assert saved == record(501_000, 500_000, 100)
+    f.g.left(mut f.w, 1)
+    saved.truncate(10)
+    let e = f.g.join(f.w, 1, .Some(move saved))
+    assert e.x == 501_000 && f.g.gold_of(1) == 0
+}
+
+test "no trading message can trap or make gold" (seed: u64, mut t: std.Tape) {
+    let f = Field.new(3)
+    for _ in 0..150 {
+        let who = 1 + t.pick(3)
+        let d: Vec<u8> = [t.pick(7).to_u8()]
+        match t.pick(4) {
+            0 => d.push_u32_le(f.at(1 + t.pick(3)).id)
+            1 => d.push_u64_le(t.pick(130))
+            2 => d.push_u64_le(f.revision(who))
+            _ => for _ in 0..t.pick(12) { d.push(t.draw<u8>()) }
+        }
+        f.says(who, d)
+        if t.pick(3) == 0 { f.step() }
+        for pair in std.mem.take(mut f.w.trades) {
+            f.g.traded(mut f.w, f.w.entities[pair.0.to_u64() - 1].character, f.w.entities[pair.1.to_u64() - 1].character)
+        }
+        assert f.g.gold_of(1) + f.g.gold_of(2) + f.g.gold_of(3) == 300
+    }
+}
