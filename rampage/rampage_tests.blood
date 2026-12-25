@@ -23,7 +23,7 @@ test "client messages survive a round trip" (seed: u64, mut t: std.Tape) {
     }
     let token = t.draw<u64>()
     let messages: [rampage.FromClient; 4] = [
-        .Hello { version: t.draw<u16>() }, .Join { token }, .Move { token, input }, .Leave { token },
+        .Hello { version: t.draw<u16>() }, .Join { token }, .Move { token, ack: t.draw<u32>(), input }, .Leave { token },
     ]
     let b = std.bytes.Bytes.new()
     for m in messages {
@@ -32,20 +32,73 @@ test "client messages survive a round trip" (seed: u64, mut t: std.Tape) {
     }
 }
 
-test "a full snapshot survives a round trip and fits one datagram" (seed: u64, mut t: std.Tape) {
-    let b = std.bytes.Bytes.new()
-    let sent: Vec<rampage.Seen> = []
-    let count = t.pick(rampage.MAX_VISIBLE + 1)
-    rampage.begin_snapshot(9, 4, count, mut b)
-    for _ in 0..count {
-        let e = rampage.Seen {
-            id: t.draw<u32>(), kind: t.draw<u16>(), hp: t.draw<u16>(), x: t.draw<i32>(), y: t.draw<i32>(),
+priv fn draw_view(mut t: std.Tape, old: [rampage.Seen]) -> Vec<rampage.Seen> {
+    let out: Vec<rampage.Seen> = []
+    for id in 1..=t.pick(rampage.MAX_VISIBLE + 1).to_u32() {
+        let fate = t.pick(6)
+        if fate == 0 { continue }
+        let known = old.find_index { e => e.id == id }
+        let e = if known is .Some(i) { old[i] } else {
+            rampage.Seen { id, kind: t.draw<u16>(), hp: t.draw<u16>(), x: t.draw<i32>(), y: t.draw<i32>() }
         }
-        rampage.push_seen(e, mut b)
-        sent.push(e)
+        if fate == 1 { e.x = e.x.wrapping_add(250) }
+        if fate == 2 { e.y = t.draw<i32>() }
+        if fate == 3 { e.hp = t.draw<u16>() }
+        if fate == 4 { e.kind = t.draw<u16>() }
+        out.push(e)
     }
-    assert b.len() <= rampage.MAX_DATAGRAM
-    assert rampage.FromServer.decode(b) == .Some(.Snapshot { tick: 9, last_seq: 4, seen: move sent })
+    out
+}
+
+test "a snapshot turns the old view into the new one" (seed: u64, mut t: std.Tape) {
+    let s = rampage.Scratch.new()
+    let had = rampage.View { tick: 4, seen: draw_view(mut t, []) }
+    let want = draw_view(mut t, had.seen)
+    let promised = rampage.View {}
+    let base = had.seen.clone()
+    // What doesn't fit in one packet follows in the next ones.
+    for round in 0..12u32 {
+        s.wanted.clear()
+        for e in want { s.wanted.push(rampage.Candidate { now: e, rank: e.id.to_i64() }) }
+        rampage.encode_snapshot(5 + round, 7, rampage.View { tick: 4 + round, seen: base.clone() }, mut s, mut promised)
+        assert s.tx.len() <= rampage.MAX_DATAGRAM
+        assert rampage.FromServer.decode(s.tx) == .Some(.Snapshot { tick: 5 + round, base: 4 + round, last_seq: 7 })
+        let .Some(got) = rampage.apply_snapshot(s.tx, base) else { return assert false }
+        assert got.seen == promised.seen && got.tick == 5 + round
+        base = move got.seen
+    }
+    assert base == want
+}
+
+test "damaged snapshots are refused or read, never a trap" (seed: u64, mut t: std.Tape) {
+    let s = rampage.Scratch.new()
+    let had = rampage.View { tick: 4, seen: draw_view(mut t, []) }
+    for e in draw_view(mut t, had.seen) { s.wanted.push(rampage.Candidate { now: e, rank: 0 }) }
+    let out = rampage.View {}
+    rampage.encode_snapshot(5, 0, had, mut s, mut out)
+    let d = s.tx.view_of().to_vec()
+    for _ in 0..1 + t.pick(4) { d[t.pick(d.len())] = t.draw<u8>() }
+    d.truncate(t.pick(d.len() + 1))
+    if rampage.apply_snapshot(d, had.seen) is .Some(v) { assert v.seen.len() <= had.seen.len() + 255 }
+    else { assert true }
+}
+
+test "keep_nearest keeps the closest, and always me" (seed: u64, mut t: std.Tape) {
+    let near: Vec<rampage.Near> = []
+    for at in 0..1 + t.pick(300) { near.push(rampage.Near { at, dist2: t.pick(1_000_001).to_i64() }) }
+    let me = t.pick(near.len())
+    let cap = 1 + t.pick(50)
+    let before = near.clone()
+    rampage.keep_nearest(mut near, me, 1000, cap)
+    assert near.len() == std.num.min(before.len(), cap)
+    assert near.any { n => n.at == me }
+    // Nobody left out may be a whole ring closer than somebody kept.
+    let ring: i64 = 1_000_000 / 64 + 1
+    let worst: i64 = 0
+    for n in near { if n.at != me { worst = std.num.max(worst, n.dist2) } }
+    for b in before {
+        if !(near.any { n => n.at == b.at }) { assert b.dist2 + ring > worst }
+    }
 }
 
 test "no bytes from the network can trap the decoders" (seed: u64, mut t: std.Tape) {

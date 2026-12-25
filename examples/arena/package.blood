@@ -4,5 +4,5 @@ Package {
     name: "arena"
     version: "0.1.0"
     entry: "arena.server.main"
-    deps: [Dep { name: "rampage", caps: [.Clock, .Net, .Random] }]
+    deps: [Dep { name: "rampage", caps: [.Clock, .Net, .Random, .Scheduler] }]
 }
