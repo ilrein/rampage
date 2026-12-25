@@ -283,6 +283,7 @@ priv fn Server.sealed<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.So
         .Some(.Move { ack, input }) => {
             if newer(ack, s.sessions[i].ack) { s.sessions[i].ack = ack }
             let .Some(at) = s.world.find(s.sessions[i].entity) else { return true }
+            s.world.entities[at].sees = s.sessions[i].ack
             if newer(input.seq, s.world.entities[at].input.seq) { s.world.entities[at].input = input }
         }
         .Some(.Mail) => {

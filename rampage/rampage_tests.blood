@@ -192,3 +192,25 @@ test "a busy server slows down, but never by more than four times, and recovers"
     for _ in 0..60 { step = pace.after(1_000_000) }
     assert step == normal
 }
+
+test "the world remembers where everyone was, half a second back" {
+    let w = rampage.World.new(1_000_000, 10_000)
+    let first = w.spawn(rampage.Entity {})
+    let runner = w.spawn(rampage.Entity { y: 500 })
+    for t in 1..=40u32 {
+        w.tick = t
+        let .Some(at) = w.find(runner) else { return assert false }
+        w.entities[at].x = t.to_i32() * 1000
+        w.reindex()
+        // Moving to another slot in the list doesn't mix up the memories.
+        if t == 35 { w.despawn(first) }
+    }
+    w.tick = 41
+    let .Some(at) = w.find(runner) else { return assert false }
+    for t in 31..=40u32 { assert w.where_was(at, t) == (t.to_i32() * 1000, 500) }
+    // Too long ago, now, or a made-up tick: where they are.
+    for t in [0u32, 30, 41, 42, 4_000_000_000] { assert w.where_was(at, t) == (40_000, 500) }
+    let late = w.spawn(rampage.Entity { x: 7 })
+    let .Some(new) = w.find(late) else { return assert false }
+    assert w.where_was(new, 39) == (7, 0)
+}

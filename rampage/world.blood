@@ -14,7 +14,21 @@ pub struct Entity {
     y: i32 = 0,
     /// The player's latest input; stays empty for entities no player controls.
     input: Input = Input {},
+    /// The tick of the newest snapshot this player has: what is on their screen, at most. 0 for others.
+    sees: u32 = 0,
 }
+
+/// How many ticks back `World.where_was` can look: half a second at 20 ticks a second. Looking further
+/// back would let a player with a slow connection hit people who are long gone.
+pub const MAX_REWIND: u32 = 10
+priv const TRAIL: u64 = 16
+
+@derive(Copy)
+priv struct Spot { x: i32 = 0, y: i32 = 0 }
+
+/// Where an entity stood; tick `t` sits at `t % TRAIL`.
+@derive(Copy)
+priv struct Trail { spots: [Spot; 16], born: u32 }
 
 /// Something a game wants a player to hear. It arrives, in order within its lane, or the player is gone.
 pub struct Mail {
@@ -36,6 +50,8 @@ pub struct World {
     tick: u32,
     /// What the game has said since the last tick; the server delivers it.
     mail: Vec<Mail>,
+    /// One for each of `entities`, in the same order.
+    priv trails: Vec<Trail>,
     priv slots: Map<u32, u64>,
     priv next_id: u32,
     priv cell: i32,
@@ -52,7 +68,7 @@ pub fn World.new(size: i32, want_cell: i32) -> World requires size > 0 && want_c
     let cell = std.num.max(want_cell, size / 256 + 1)
     let side = (size / cell).to_u64() + 1
     World {
-        entities: [], size, tick: 0, mail: [], slots: Map.new(), next_id: 1, cell, side,
+        entities: [], size, tick: 0, mail: [], trails: [], slots: Map.new(), next_id: 1, cell, side,
         starts: Vec.filled<u64>(side * side + 1, 0), items: [], homes: [],
     }
 }
@@ -63,6 +79,7 @@ pub fn World.spawn(mut w: World, e: Entity) -> u32 {
     w.next_id += 1
     w.slots.insert(id, w.entities.len())
     w.entities.push(Entity { id, ..e })
+    w.trails.push(Trail { spots: [Spot {}; 16], born: w.tick })
     id
 }
 
@@ -72,9 +89,11 @@ pub fn World.despawn(mut w: World, id: u32) {
     if at != last {
         let moved = w.entities[last]
         w.entities[at] = moved
+        w.trails[at] = w.trails[last]
         w.slots.insert(moved.id, at)
     }
     w.entities.truncate(last)
+    w.trails.truncate(last)
 }
 
 /// Sends `bytes` to the player who controls entity `to`. Nobody hears it if that isn't a player.
@@ -96,7 +115,18 @@ pub fn World.tell_near(mut w: World, x: i32, y: i32, radius: i32, lane: u64, byt
 /// Where `id` sits in `entities` until the next spawn or despawn.
 pub fn World.find(w: World, id: u32) -> Option<u64> { w.slots.lookup(id) }
 
-/// Clamps every position into the world and rebuilds the grid with a counting sort.
+/// Where `entities[at]` stood at the end of tick `tick`, or where it is now if that isn't known. Judge a hit by
+/// `where_was(target, attacker.sees)`: then a player hits what was on their screen, whatever their delay.
+pub fn World.where_was(w: World, at: u64, tick: u32) -> (i32, i32) {
+    let e = w.entities[at]
+    let ago = w.tick.wrapping_sub(tick)
+    // The current tick isn't over yet. Before `born + 1` there was nothing to remember.
+    if ago == 0 || ago > MAX_REWIND || !newer(tick, w.trails[at].born) { return (e.x, e.y) }
+    let s = w.trails[at].spots[tick.to_u64() % TRAIL]
+    (s.x, s.y)
+}
+
+/// Clamps every position into the world, remembers them, and rebuilds the grid with a counting sort.
 pub fn World.reindex(mut w: World) {
     let n = w.entities.len()
     let cells = w.side * w.side
@@ -107,6 +137,7 @@ pub fn World.reindex(mut w: World) {
         let y = std.num.clamp(w.entities[i].y, 0, w.size)
         w.entities[i].x = x
         w.entities[i].y = y
+        w.trails[i].spots[w.tick.to_u64() % TRAIL] = Spot { x, y }
         let c = (y / w.cell).to_u64() * w.side + (x / w.cell).to_u64()
         w.homes.push(c)
         w.starts[c + 1] += 1
