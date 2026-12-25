@@ -355,7 +355,7 @@ priv fn Gateway.forward(mut g: Gateway, i: u64, now: u64) needs { std.sys.Net, s
 }
 
 /// Passes on what the server sent.
-priv fn Gateway.read_server(mut g: Gateway, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn Gateway.read_server(mut g: Gateway, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     for _ in 0..BURST {
         let heard = g.conns[i].hear(now, mut g.msg, g.config.max_backlog, mut g.stats)
         if heard == .Nothing { return }
