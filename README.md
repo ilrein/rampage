@@ -83,8 +83,15 @@ impl rampage.Game for Meadow {
 The compiler holds you to it: these functions can't reach the network, a file or the clock, so a game
 rule can never make the world wait, and tests can replay any moment exactly.
 
-[`examples/arena`](examples/arena) is a whole game: movement, wolves, attacks and respawning, with a
-server and load-test bots.
+[`examples/arena`](examples/arena) is a whole game: movement, wolves, attacks, gold and trading, with a
+server and load-test bots. [`examples/zones`](examples/zones) splits one world over two servers. Run each line in
+its own terminal and watch a player walk back and forth across the border:
+
+```sh
+blood run --release zones.server.main -- 1 zones.db
+blood run --release zones.server.main -- 2 zones.db
+blood run --release zones.walker.main
+```
 
 ## How it works
 
@@ -122,7 +129,9 @@ server and load-test bots.
 - **Whole-number positions**, in millimetres, so movement is the same on every machine.
 
 The tests run the real server and real clients on Blood's simulated network and clock, dropping one
-packet in three and delaying the rest by up to 120 ms.
+packet in three and delaying the rest by up to 120 ms. Two more try every order in which saves, crashes and
+handoffs of a character can happen in a small model of two zones, and play long random games of trades, handoffs and
+crashes, checking after every step that no coin was copied or lost.
 
 | Folder | What's in it |
 |---|---|
@@ -131,7 +140,7 @@ packet in three and delaying the rest by up to 120 ms.
 | [`cluster`](cluster) | Splitting the world over several servers |
 | [`accounts`](accounts) | Names, passwords and login tickets |
 | [`gateway`](gateway), [`web`](web) | Playing in a browser |
-| [`examples/arena`](examples/arena) | A small game, and bots to load it |
+| [`examples`](examples) | A small game with bots to load it, and a world on two servers |
 
 ## How fast is it?
 
