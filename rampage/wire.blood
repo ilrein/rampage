@@ -70,6 +70,7 @@ pub const MSG_MAIL: u8 = 5
 pub const MSG_WELCOME: u8 = 18
 pub const MSG_SNAPSHOT: u8 = 19
 pub const MSG_BYE: u8 = 20
+pub const MSG_MOVED: u8 = 21
 
 /// What a player holds down. Sent every client tick, so a lost packet is repaired by the next.
 @derive(Copy, Eq, Show)
@@ -93,20 +94,30 @@ pub struct Seen {
 
 /// Why the server ended a session.
 @derive(Copy, Eq, Show)
-pub enum Goodbye { Left, LoggedInElsewhere, TryAgainLater, Full }
+pub enum Goodbye {
+    Left,
+    LoggedInElsewhere,
+    TryAgainLater,
+    Full,
+    /// The character waits at another server. This comes as `Moved`, with its address.
+    Moved,
+}
 
 pub fn Goodbye.code(g: Goodbye) -> u8 {
-    match g { .Left => 0, .LoggedInElsewhere => 1, .TryAgainLater => 2, .Full => 3 }
+    match g { .Left => 0, .LoggedInElsewhere => 1, .TryAgainLater => 2, .Full => 3, .Moved => 4 }
 }
 
 @derive(Copy, Eq, Show)
 pub enum FromServer {
-    /// The entity the player controls, and the side of the world in millimetres.
+    /// The entity the player controls, and the side of the world in millimetres. It is repeated every
+    /// few seconds, because `tick_hz` drops while the server is too busy to keep up.
     Welcome { entity: u32, tick_hz: u16, size: i32 },
     /// Only the header: `apply_snapshot` reads the rest, given the view at tick `base`.
     Snapshot { tick: u32, base: u32, last_seq: u32 },
     Mail,
     Bye { why: Goodbye },
+    /// The character is stored and ready at the server at `to`: log in there with a new ticket.
+    Moved { to: std.sys.SocketAddr },
 }
 
 @derive(Copy, Eq, Show)
@@ -154,6 +165,34 @@ pub fn encode_bye(why: Goodbye, mut out: std.bytes.Bytes) {
     out.push_byte(why.code())
 }
 
+pub fn encode_moved(to: std.sys.SocketAddr, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_byte(MSG_MOVED)
+    push_addr(to, mut out)
+}
+
+// The standard way to write an IPv4 address as an IPv6 one, ::ffff:a.b.c.d.
+priv const MAPPED: u64 = 0xffff_0000_0000
+
+/// Appends 18 bytes that name `addr`.
+priv fn push_addr(addr: std.sys.SocketAddr, mut out: std.bytes.Bytes) {
+    match addr {
+        .V4 { ip, port } => { out.push_u64_le(0); out.push_u64_le(MAPPED | ip.bits().to_u64()); out.push_u16_le(port) }
+        .V6 { ip, port, .. } => { out.push_u64_le(ip.hi); out.push_u64_le(ip.lo); out.push_u16_le(port) }
+    }
+}
+
+priv fn load_addr(d: [u8], at: u64) -> std.sys.SocketAddr {
+    let hi = std.bytes.load_u64_le(d, at)
+    let lo = std.bytes.load_u64_le(d, at + 8)
+    let port = std.bytes.load_u16_le(d, at + 16)
+    if hi == 0 && lo >> 32 == MAPPED >> 32 {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(lo.to_u32()), port)
+    } else {
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi, lo }, port)
+    }
+}
+
 pub fn FromServer.decode(d: [u8]) -> Option<FromServer> {
     let n = d.len()
     if n == 0 { return .None }
@@ -170,6 +209,7 @@ pub fn FromServer.decode(d: [u8]) -> Option<FromServer> {
         })
     }
     if d[0] == MSG_MAIL { return .Some(.Mail) }
+    if d[0] == MSG_MOVED && n == 19 { return .Some(.Moved { to: load_addr(d, 1) }) }
     if d[0] == MSG_BYE && n == 2 {
         for why in [Goodbye.Left, .LoggedInElsewhere, .TryAgainLater, .Full] {
             if why.code() == d[1] { return .Some(.Bye { why }) }

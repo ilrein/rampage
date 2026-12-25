@@ -18,14 +18,29 @@ priv const SHUTDOWN_NS: u64 = 10_000_000_000
 ///     }
 ///
 /// Characters are loaded and saved by that worker, so a slow database delays logins but never the world.
-pub struct Loop { poller: std.sys.Poller, step: u64, due: u64 }
+pub struct Loop { poller: std.sys.Poller, pace: Pace, due: u64 }
+
+/// How long a tick takes. When the work doesn't fit in it, every tick gets longer and the players are told,
+/// so a battle that is too big plays in slow motion. EVE Online calls this time dilation.
+@derive(Copy)
+pub struct Pace { normal_ns: u64, busy_ns: u64 = 0 }
+
+/// The slowest we go is a quarter of the normal speed. Beyond that, ticks are skipped.
+priv const SLOWEST: u64 = 4
+
+/// Notes that the last tick was `busy_ns` of work, and answers how long the next one should last.
+pub fn Pace.after(mut p: Pace, busy_ns: u64) -> u64 {
+    // An average over about eight ticks, so one slow tick changes little.
+    p.busy_ns = (p.busy_ns * 7 + busy_ns) / 8
+    std.num.clamp(p.busy_ns / 9 * 10, p.normal_ns, p.normal_ns * SLOWEST)
+}
 
 /// `fd` is a non-blocking UDP socket.
 pub fn Loop.open(fd: std.os.Fd, tick_hz: u16) -> Loop needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let step: u64 = 1_000_000_000 / tick_hz.to_u64()
     let poller = std.sys.Poll.open()?
     match try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) {
-        .Ok(_) => Loop { poller: move poller, step, due: std.sys.Clock.now() + step }
+        .Ok(_) => Loop { poller: move poller, pace: Pace { normal_ns: step }, due: std.sys.Clock.now() + step }
         .Err(e) => { std.sys.Poll.close(mut poller) ?? (); fail e }
     }
 }
@@ -39,20 +54,27 @@ pub fn Loop.close(move l: Loop) needs { std.sys.Poll } fails { std.sys.IoError }
 pub fn Loop.turn<G: Game>(mut l: Loop, mut s: Server<G>, fd: std.os.Fd, saver: store.Saver)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
+    let began = std.sys.Clock.now()
+    let waited: u64 = 0
     while true {
         let now = std.sys.Clock.now()
-        if now < l.due { let _ = std.sys.Poll.wait(mut l.poller, mut events, .Some(l.due - now))? }
+        if now < l.due {
+            let _ = std.sys.Poll.wait(mut l.poller, mut events, .Some(l.due - now))?
+            waited += std.sys.Clock.now() - now
+        }
         s.receive(fd, std.sys.Clock.now(), unix_now())
         s.exchange(fd, saver)
         if std.sys.Clock.now() >= l.due { break }
     }
     s.tick(fd, std.sys.Clock.now())
-    l.due += l.step
+    let step = l.pace.after(std.sys.Clock.now() - began - waited)
+    s.set_pace((1_000_000_000 / step).to_u16())
+    l.due += step
     // After a long stall, skip what was missed instead of racing through it.
     let after = std.sys.Clock.now()
-    if after > l.due + l.step * 5 {
-        s.stats.skipped += (after - l.due) / l.step
-        l.due = after + l.step
+    if after > l.due + step * 5 {
+        s.stats.skipped += (after - l.due) / step
+        l.due = after + step
     }
 }
 
@@ -84,7 +106,7 @@ pub fn Server.exchange<G: Game>(mut s: Server<G>, fd: std.os.Fd, saver: store.Sa
             .Loaded { character, saved: .None } => s.loaded(fd, character, 0, .None)
             .LoadFailed { character, .. } => s.load_failed(fd, character)
             // Each save goes alone, so its ticket can simply be the character.
-            .Saved { ticket } => s.books.saved(ticket)
+            .Saved { ticket } => s.saved(fd, ticket)
             .Stale { character, .. } => s.lost(fd, character)
             .SaveFailed { ticket, .. } => s.books.save_failed(ticket, std.sys.Clock.now())
         }

@@ -6,10 +6,16 @@ priv const SESSIONS_PER_JOB: u64 = 16
 /// What the game's own messages may use of a packet.
 priv const MAIL_BUDGET: u64 = 1100
 priv const SAVE_EVERY_S: u32 = 30
+/// How often every player hears the current pace.
+priv const WELCOME_EVERY_S: u32 = 2
+/// How many packets tell a departing player where to go.
+priv const TIMES_TOLD: u32 = 10
 
 /// The rules of one game. Rampage calls these on one thread, in a fixed order. They can't reach the
 /// network or a database, so they can never make the world wait.
 pub trait Game {
+    /// Whether `character` may enter here. Only a world split over several servers needs its own answer.
+    fn admit(mut g: Self, character: u64, saved: Option<Vec<u8>>) -> Door { .Enter }
     /// The entity `character` controls. `saved` is what `save` answered when they last left, or `None`
     /// the first time. Rampage fills in `id` and `character`.
     fn join(mut g: Self, w: World, character: u64, saved: Option<Vec<u8>>) -> Entity;
@@ -19,6 +25,17 @@ pub trait Game {
     fn tick(mut g: Self, mut w: World);
     /// What to remember about `e`, a player's entity, until `join`.
     fn save(g: Self, e: Entity) -> Vec<u8>;
+}
+
+/// What happens to someone who logs in.
+pub enum Door {
+    Enter,
+    /// Store `bytes` first, so that no other server can let the character in too. `join` gets them as `saved`.
+    Claim { bytes: Vec<u8> },
+    /// The character is at the server at `addr`.
+    Elsewhere { addr: std.sys.SocketAddr },
+    /// Nobody can enter as this character for now.
+    Closed,
 }
 
 @derive(Copy)
@@ -34,7 +51,14 @@ pub struct Config {
 }
 
 /// A player whose character is still being fetched. Everything is ready except who they are.
-priv struct Waiting { session: Session }
+priv struct Waiting {
+    session: Session,
+    /// What is being stored to make the character ours.
+    claim: Option<Vec<u8>> = .None,
+}
+
+/// A player on the way to another server.
+priv struct Departing { session: Session, to: std.sys.SocketAddr, told: u32 = 0 }
 
 priv struct Session {
     id: u64,
@@ -79,6 +103,10 @@ pub struct Server<G> {
     priv spent: SpentTickets,
     priv sessions: Vec<Session>,
     priv waiting: Vec<Waiting>,
+    priv departing: Vec<Departing>,
+    /// Ticks a second right now, and what the players last heard.
+    priv pace: u16,
+    priv announced: u16,
     /// Session id to index in `sessions`. We picked the ids at random, so nobody can aim for collisions.
     priv by_id: Map<u64, u64>,
     priv by_entity: Map<u32, u64>,
@@ -102,6 +130,9 @@ pub fn Server.new<G>(move game: G, key: [u8; 32], number: u32, config: Config) -
         spent: SpentTickets.new(),
         sessions: [],
         waiting: [],
+        departing: [],
+        pace: config.tick_hz,
+        announced: config.tick_hz,
         by_id: Map.new(),
         by_entity: Map.new(),
         rx: std.bytes.Bytes.new(),
@@ -111,7 +142,7 @@ pub fn Server.new<G>(move game: G, key: [u8; 32], number: u32, config: Config) -
     }
 }
 
-/// How many times a second the world moves.
+/// How many times a second the world moves when the server keeps up.
 pub fn Server.tick_hz<G: Game>(s: Server<G>) -> u16 { s.config.tick_hz }
 
 pub fn Server.players<G>(s: Server<G>) -> u64 { s.sessions.len() }
@@ -205,12 +236,19 @@ priv fn Server.log_in<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.So
         return true
     }
     // The newest login wins: whoever had this character makes way, and is saved first.
+    let claim: Option<Vec<u8>> = .None
     if s.waiting_for(t.character) is .Some(i) {
-        if s.take_waiting(i) is .Some(old) { s.refuse(fd, move old.session, .LoggedInElsewhere) }
+        if s.take_waiting(i) is .Some(old) {
+            let Waiting { session: theirs, claim: held } = move old
+            claim = move held
+            s.refuse(fd, move theirs, .LoggedInElsewhere)
+        }
     }
     if s.playing(t.character) is .Some(i) { s.end(fd, i, .LoggedInElsewhere) }
-    let _ = s.books.want(t.character)
-    s.waiting.push(Waiting { session: move session })
+    // If they were on their way out, they changed their mind.
+    s.departing.retain { d => d.session.character != t.character }
+    if claim is .None { let _ = s.books.want(t.character) }
+    s.waiting.push(Waiting { session: move session, claim: move claim })
     true
 }
 
@@ -230,7 +268,7 @@ priv fn Session.new(keys: SessionKeys, addr: std.sys.SocketAddr, character: u64)
 }
 
 priv fn Server.welcome<G>(mut s: Server<G>, fd: std.os.Fd, i: u64) needs { std.sys.Net } {
-    encode_welcome(s.sessions[i].entity, s.config.tick_hz, s.world.size, mut s.msg)
+    encode_welcome(s.sessions[i].entity, s.pace, s.world.size, mut s.msg)
     s.sessions[i].post(fd, s.msg, mut s.tx)
 }
 
@@ -263,11 +301,16 @@ priv fn Server.sealed<G: Game>(mut s: Server<G>, fd: std.os.Fd, addr: std.sys.So
 priv fn Server.end<G: Game>(mut s: Server<G>, fd: std.os.Fd, i: u64, why: Goodbye) needs { std.sys.Net } {
     encode_bye(why, mut s.msg)
     s.sessions[i].post(fd, s.msg, mut s.tx)
-    let gone = try { s.sessions.swap_remove(i)? } catch { NotFound => return }
-    if s.world.find(gone.entity) is .Some(at) {
+    if s.world.find(s.sessions[i].entity) is .Some(at) {
         let e = s.world.entities[at]
-        s.books.leave(gone.character, s.game.save(e))
+        s.books.leave(s.sessions[i].character, s.game.save(e))
     }
+    let _ = s.take_session(i)
+}
+
+/// Takes session `i` and its entity out of the world.
+priv fn Server.take_session<G>(mut s: Server<G>, i: u64) -> Option<Session> {
+    let gone = try { s.sessions.swap_remove(i)? } catch { NotFound => return .None }
     s.world.despawn(gone.entity)
     let _ = s.by_id.remove(gone.id)
     let _ = s.by_entity.remove(gone.entity)
@@ -275,24 +318,83 @@ priv fn Server.end<G: Game>(mut s: Server<G>, fd: std.os.Fd, i: u64, why: Goodby
         s.by_id.insert(s.sessions[i].id, i)
         s.by_entity.insert(s.sessions[i].entity, i)
     }
+    .Some(move gone)
 }
+
+/// Hands the player who controls `entity` to the server at `to`. They leave this world now. Once `data`
+/// is stored as their character, they are told where to go, so they never arrive before their belongings.
+/// Answers `false` if no player controls `entity`.
+pub fn Server.redirect<G>(mut s: Server<G>, entity: u32, to: std.sys.SocketAddr, move data: Vec<u8>) -> bool {
+    let .Some(i) = s.by_entity.lookup(entity) else { return false }
+    let .Some(session) = s.take_session(i) else { return false }
+    s.books.leave(session.character, move data)
+    s.departing.push(Departing { session: move session, to })
+    true
+}
+
+/// Tells those whose character is stored where to go. We say it on several ticks, as packets get lost.
+priv fn Server.see_off<G>(mut s: Server<G>, fd: std.os.Fd) needs { std.sys.Net } {
+    for d in mut s.departing {
+        if s.books.is_known(d.session.character) { continue }
+        encode_moved(d.to, mut s.msg)
+        d.session.post(fd, s.msg, mut s.tx)
+        d.told += 1
+    }
+    s.departing.retain { d => d.told < TIMES_TOLD }
+}
+
+/// Changes how many ticks a second we promise. `Loop` lowers it when the server can't keep up, and
+/// every player hears about it, so the whole world slows down evenly instead of stuttering.
+pub fn Server.set_pace<G>(mut s: Server<G>, tick_hz: u16) { s.pace = tick_hz }
+
+/// How many ticks a second we promise right now.
+pub fn Server.pace<G>(s: Server<G>) -> u16 { s.pace }
 
 /// The database answered: `character` was last stored as `data`, at `version` (0 and `None` for a
 /// character it has never seen). The player who asked for them enters the world.
 pub fn Server.loaded<G: Game>(mut s: Server<G>, fd: std.os.Fd, character: u64, version: u64, move data: Option<Vec<u8>>) needs { std.sys.Net } {
     s.books.loaded(character, version)
     let .Some(w) = s.waiting_for(character) else {
-        // They gave up. Put the character back as it was.
-        s.books.leave(character, (move data) ?? [])
+        // They gave up. Nothing changed, so there's nothing to store.
+        s.books.lost(character)
         return
     }
+    match s.game.admit(character, data) {
+        .Enter => s.enter(fd, w, data)
+        .Claim { bytes } => {
+            s.books.save(character, bytes.clone())
+            s.waiting[w].claim = .Some(move bytes)
+        }
+        .Elsewhere { addr } => {
+            s.books.lost(character)
+            let .Some(who) = s.take_waiting(w) else { return }
+            s.departing.push(Departing { session: move who.session, to: addr })
+        }
+        .Closed => {
+            s.books.lost(character)
+            if s.take_waiting(w) is .Some(who) { s.refuse(fd, move who.session, .TryAgainLater) }
+        }
+    }
+}
+
+/// The database stored `character`. If that was a claim, they enter the world.
+pub fn Server.saved<G: Game>(mut s: Server<G>, fd: std.os.Fd, character: u64) needs { std.sys.Net } {
+    s.books.saved(character)
+    let .Some(w) = s.waiting_for(character) else { return }
+    let claim = std.mem.replace(mut s.waiting[w].claim, .None)
+    if claim is .Some(_) { s.enter(fd, w, claim) }
+}
+
+/// Puts the player who waits at `w` in the world.
+priv fn Server.enter<G: Game>(mut s: Server<G>, fd: std.os.Fd, w: u64, saved: Option<Vec<u8>>) needs { std.sys.Net } {
     let .Some(who) = s.take_waiting(w) else { return }
-    let e = s.game.join(s.world, character, data)
+    let character = who.session.character
+    let e = s.game.join(s.world, character, saved)
     let entity = s.world.spawn(Entity { character, input: Input {}, ..e })
     let i = s.sessions.len()
     s.by_id.insert(who.session.id, i)
     s.by_entity.insert(entity, i)
-    let Waiting { session } = move who
+    let Waiting { session, .. } = move who
     session.entity = entity
     session.heard = s.world.tick
     s.sessions.push(move session)
@@ -309,6 +411,12 @@ pub fn Server.load_failed<G>(mut s: Server<G>, fd: std.os.Fd, character: u64) ne
 /// The database holds a newer version of `character`: another server owns them now.
 pub fn Server.lost<G: Game>(mut s: Server<G>, fd: std.os.Fd, character: u64) needs { std.sys.Net } {
     s.books.lost(character)
+    s.departing.retain { d => d.session.character != character }
+    if s.waiting_for(character) is .Some(w) {
+        // Our claim came too late. Look again at who has them.
+        s.waiting[w].claim = .None
+        let _ = s.books.want(character)
+    }
     if s.playing(character) is .Some(i) { s.end(fd, i, .LoggedInElsewhere) }
 }
 
@@ -332,13 +440,22 @@ pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs 
     }
     s.save_some()
     s.books.tick(now_ns)
+    s.see_off(fd)
 
     let world: view World = s.world
     let view_mm = s.config.view
+    let pace = s.pace
+    let changed = s.pace != s.announced
+    let welcome_every = WELCOME_EVERY_S * s.config.tick_hz.to_u32()
+    s.announced = s.pace
     std.tasks.par_for_chunks_mut(mut s.sessions.view_of_mut(), SESSIONS_PER_JOB) { _job, mut batch =>
         let scratch = Scratch.new()
         let msg = std.bytes.Bytes.with_capacity(MAX_DATAGRAM)
         for p in mut batch {
+            if changed || p.entity.wrapping_add(world.tick) % welcome_every == 0 {
+                encode_welcome(p.entity, pace, world.size, mut msg)
+                p.post(fd, msg, mut scratch.tx)
+            }
             p.send_snapshot(world, view_mm, fd, mut scratch, mut msg)
             msg.clear()
             msg.push_byte(MSG_MAIL)
@@ -367,6 +484,14 @@ priv fn Server.save_some<G: Game>(mut s: Server<G>) {
 
 /// Saves and says goodbye to everyone. Carry out `books.work` until `books.is_settled()` before exiting.
 pub fn Server.shut_down<G: Game>(mut s: Server<G>, fd: std.os.Fd) needs { std.sys.Net } {
+    while s.take_waiting(0) is .Some(w) {
+        let Waiting { session, claim } = move w
+        match move claim {
+            .Some(bytes) => s.books.leave(session.character, move bytes)
+            .None => {}
+        }
+        s.refuse(fd, move session, .TryAgainLater)
+    }
     while s.sessions.len() > 0 { s.end(fd, s.sessions.len() - 1, .TryAgainLater) }
 }
 

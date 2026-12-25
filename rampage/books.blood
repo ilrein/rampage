@@ -46,6 +46,9 @@ pub fn Books.is_online(b: Books, character: u64) -> bool {
     if b.pages.get_view(character) is .Some(p) { p.page == .Online } else { false }
 }
 
+/// Whether `character` is online or still has something to store.
+pub fn Books.is_known(b: Books, character: u64) -> bool { b.pages.contains(character) }
+
 /// Asks for `character`. Answers `false` while they are online here: `leave` them first.
 pub fn Books.want(mut b: Books, character: u64) -> bool {
     let page: Option<Page> = if b.pages.get_view(character) is .Some(p) { .Some(p.page) } else { .None }
