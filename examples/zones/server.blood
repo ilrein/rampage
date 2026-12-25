@@ -1,0 +1,101 @@
+/// One zone server: `blood run --release zones.server.main -- ZONE [DATABASE]`, with ZONE 1 or 2.
+/// Players connect on UDP port 7800 + ZONE; the servers talk to each other on 7900 + ZONE.
+namespace zones.server
+
+priv const BEAT_NS: u64 = 1_000_000_000
+priv const CAPACITY: u32 = 1000
+
+pub fn address(zone: u32) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(7800 + zone.to_u16()) }
+priv fn back_door(zone: u32) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(7900 + zone.to_u16()) }
+
+priv fn open_socket(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(at)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Reads what the other servers said about themselves.
+priv fn listen(mut d: cluster.Directory, fd: std.os.Fd, now_ns: u64, mut rx: std.bytes.Bytes) needs { std.sys.Net } {
+    for _ in 0..100 {
+        rx.clear()
+        let more = try { let _ = std.sys.Net.recv_from(fd, mut rx, 2048)?; true } catch { std.sys.IoError { .. } => false }
+        if !more { return }
+        let _ = d.hear(rx, now_ns)
+    }
+}
+
+priv fn serve(zone: u32)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, store.Store,
+    }
+    fails { std.sys.IoError, std.os.Errno, cluster.BadGate } {
+    let other: u32 = 3 - zone
+    let fd = open_socket(address(zone))?
+    defer std.sys.Net.close_quiet(move fd)
+    let back = open_socket(back_door(zone))?
+    defer std.sys.Net.close_quiet(move back)
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let server = rampage.Server.new(
+        zones.Land.new(cluster.Zone.new(zone)?)?, zones.TEST_KEY, zone, rampage.Config { world_size: zones.SIDE },
+    )?
+    std.sys.Stdio.eprintln("zone $zone: open. This example uses keys everyone knows; use it for testing only.")
+    let saver = store.Saver.new()
+    defer store.Saver.release(move saver)
+    let clock = rampage.Loop.open(fd, server.tick_hz())?
+    defer { rampage.Loop.close(move clock) ?? () }
+    let buffer = std.bytes.Bytes.new()
+    let beat_due: u64 = 0
+    let players: u64 = 0
+    scope {
+        let worker = fork { saver.run() }
+        let result = try {
+            while (std.sys.Signals.try_recv(signals) ?? .None) is .None {
+                clock.turn(mut server, fd, saver)?
+                let now = std.sys.Clock.now()
+                server.game.now_ns = now
+                listen(mut server.game.directory, back, now, mut buffer)
+                zones.hand_over(mut server)
+                if server.players() != players {
+                    players = server.players()
+                    std.sys.Stdio.eprintln("zone $zone: $players here")
+                }
+                if now < beat_due { continue }
+                beat_due = now + BEAT_NS
+                let me = cluster.ZoneInfo { zone, addr: address(zone), players: players.to_u32(), capacity: CAPACITY }
+                server.game.directory.encode(me, std.sys.Clock.wall().ns.to_u64(), mut buffer)
+                // The other zone may be down; it will hear the next one.
+                let _ = try { std.sys.Net.send_to(back, back_door(other), buffer)? } catch { std.sys.IoError { .. } => 0 }
+            }
+        }
+        let saved = server.finish(fd, saver)
+        worker.join_ok()
+        std.sys.Stdio.eprintln(if saved { "zone $zone: everyone is saved" } else { "zone $zone: gave up on the database; some progress is lost" })
+        result?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let zone = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+        if zone != 1 && zone != 2 {
+            std.sys.Stdio.eprintln("usage: zones.server.main -- ZONE [DATABASE], with ZONE 1 or 2")
+            return 2
+        }
+        let path = if args.len() > 1 { args[1].clone() } else { "zones.db" }
+        try {
+            provide { sql.sqlite.Open(path, .{}), store.Sql } {
+                store.create_tables()?
+                serve(zone.to_u32())?
+            }
+            0
+        } catch {
+            std.sys.IoError { path: p, kind } => { std.sys.Stdio.eprintln("zone $zone: $p: $kind"); 1 }
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("zone $zone: no random bytes from the system"); 1 }
+            cluster.BadGate { index } => { std.sys.Stdio.eprintln("zone $zone: gate $index is wrong"); 1 }
+            e => { std.sys.Stdio.eprintln("zone $zone: $e"); 1 }
+        }
+    }
+}
