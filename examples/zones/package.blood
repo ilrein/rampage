@@ -1,0 +1,14 @@
+/// `zones`: one world on two servers. Zone 1 lies west of zone 2, and whoever walks across the border
+/// is handed to the other server with everything they carry. Both servers share one database.
+Package {
+    name: "zones"
+    version: "0.1.0"
+    entry: "zones.server.main"
+    test_caps: [.Clock, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "rampage", caps: [.Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "cluster", caps: [.Random] }
+        Dep { name: "store", caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

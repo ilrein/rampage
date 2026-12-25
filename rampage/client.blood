@@ -174,10 +174,10 @@ priv fn Link.ask(mut l: Link, fd: std.os.Fd) needs { std.sys.Net } {
     l.post(fd)
 }
 
-/// Seals and sends one message of at most `MAX_PAYLOAD` bytes. Does nothing before the server has
-/// answered.
+/// Seals and sends one message of at most `MAX_PAYLOAD` bytes. Does nothing before the server's
+/// first message: until then the keys may still change, and changing back would repeat nonces.
 pub fn Link.send(mut l: Link, fd: std.os.Fd, msg: [u8]) needs { std.sys.Net } {
-    if l.line.len() > 0 && l.line[0].sealer.seal(msg, mut l.tx) { l.post(fd) }
+    if l.settled && l.line[0].sealer.seal(msg, mut l.tx) { l.post(fd) }
 }
 
 priv fn Link.post(mut l: Link, fd: std.os.Fd) needs { std.sys.Net } {

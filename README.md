@@ -28,14 +28,23 @@ To play it yourself, leave the server running, and in another terminal:
 blood run --release gateway.main                       # then open http://localhost:8080
 ```
 
-Open it in two windows with `?guest=ada` and `?guest=bob` to meet yourself.
+Open it in a normal and a private window to meet yourself.
 
 Set `RAMPAGE_DB=world.db` to keep characters in a SQLite file, and stop the server with Ctrl-C to save
 everyone first. Set `RAMPAGE_KEY` to 64 hex digits (`openssl rand -hex 32`) in every terminal to lock out
 anyone without the key.
 
-For names and passwords, run `accounts.main` with the same key; [accounts/web.blood](accounts/web.blood) describes
-its two requests. The accounts service and the gateway don't speak HTTPS. Put a web server that does in front of them.
+For names and passwords, run the accounts service too, with the same key in all three terminals:
+
+```sh
+export RAMPAGE_KEY=...                                 # 64 hex digits, the same everywhere
+blood run --release accounts.main -- 8081 accounts.db 1
+RAMPAGE_ACCOUNTS=127.0.0.1:8081 blood run --release gateway.main
+```
+
+Neither speaks HTTPS, so passwords would cross the network in the clear. For anything but your own machine, put a
+web server that does HTTPS in front of the gateway. If it adds `X-Forwarded-For`, set `RAMPAGE_BEHIND_PROXY=1`,
+or all players share one limit on login attempts.
 
 ## Write a game
 
@@ -74,8 +83,15 @@ impl rampage.Game for Meadow {
 The compiler holds you to it: these functions can't reach the network, a file or the clock, so a game
 rule can never make the world wait, and tests can replay any moment exactly.
 
-[`examples/arena`](examples/arena) is a whole game: movement, wolves, attacks and respawning, with a
-server and load-test bots.
+[`examples/arena`](examples/arena) is a whole game: movement, wolves, attacks, gold and trading, with a
+server and load-test bots. [`examples/zones`](examples/zones) splits one world over two servers. Run each line in
+its own terminal and watch a player walk back and forth across the border:
+
+```sh
+blood run --release zones.server.main -- 1 zones.db
+blood run --release zones.server.main -- 2 zones.db
+blood run --release zones.walker.main
+```
 
 ## How it works
 
@@ -113,7 +129,9 @@ server and load-test bots.
 - **Whole-number positions**, in millimetres, so movement is the same on every machine.
 
 The tests run the real server and real clients on Blood's simulated network and clock, dropping one
-packet in three and delaying the rest by up to 120 ms.
+packet in three and delaying the rest by up to 120 ms. Two more try every order in which saves, crashes and
+handoffs of a character can happen in a small model of two zones, and play long random games of trades, handoffs and
+crashes, checking after every step that no coin was copied or lost.
 
 | Folder | What's in it |
 |---|---|
@@ -122,7 +140,7 @@ packet in three and delaying the rest by up to 120 ms.
 | [`cluster`](cluster) | Splitting the world over several servers |
 | [`accounts`](accounts) | Names, passwords and login tickets |
 | [`gateway`](gateway), [`web`](web) | Playing in a browser |
-| [`examples/arena`](examples/arena) | A small game, and bots to load it |
+| [`examples`](examples) | A small game with bots to load it, and a world on two servers |
 
 ## How fast is it?
 
