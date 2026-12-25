@@ -5,6 +5,6 @@ Package {
     name: "cluster"
     version: "0.1.0"
     caps: [.Random]
-    deps: [Dep { name: "store" }]
+    deps: []
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -15,7 +15,7 @@ pub struct Character {
 @derive(Eq, Show)
 pub struct Record {
     zone: u32,
-    /// The `Roster` playing this character now, or 0 when nobody is.
+    /// The server process playing this character now, or 0 when nobody is.
     holder: u64,
     x: i32,
     y: i32,

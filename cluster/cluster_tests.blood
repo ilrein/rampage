@@ -23,69 +23,36 @@ priv fn hears(mut d: Directory, z: ZoneInfo, stamp: u64, now_ns: u64) -> bool {
 }
 
 test "a player walks through a gate with everything they carry" {
-    provide { store.Memory, std.sys.Random.Live } {
+    provide { std.sys.Random.Live } {
         let atlas = Atlas.new([road(), road_back()])?
         let d = Directory.new([7; 16], 3_000)
-        let west = Roster.new(1)?
-        let east = Roster.new(2)?
-        assert west.arrive(5) is .New
-        assert west.create(hero(5, 100, "sword")) is .Here
-        assert west.arrive(5) is .Already
-        assert east.arrive(5) == Arrival.Elsewhere { zone: 1 }
+        let west = Zone.new(1)?
+        let east = Zone.new(2)?
+        assert west.admit(5, .None) is .New
+        let first = west.keep(hero(5, 100, "sword"))
+        assert east.admit(5, .Some(first.clone())) == Arrival.Elsewhere { zone: 1 }
+        assert west.admit(5, .Some(first.clone())) == Arrival.Here { character: hero(5, 100, "sword"), claim: first }
 
         assert west.cross(atlas, d, hero(5, 100, "sword"), 0) is .Stay
         // Nobody has heard of zone 2, then it is full: the player plays on in zone 1.
         assert west.cross(atlas, d, hero(5, 995, "sword"), 0) == Crossing.Closed { zone: 2 }
         assert hears(mut d, info(2, 100), DAY, 0)
         assert west.cross(atlas, d, hero(5, 995, "sword"), 0) == Crossing.Closed { zone: 2 }
-        assert west.plays(5)
 
         assert hears(mut d, info(2, 99), DAY + 1, 0)
-        assert west.cross(atlas, d, hero(5, 995, "sword, shield"), 0)
-            == Crossing.Moved { zone: 2, addr: .Some(std.sys.SocketAddr.localhost(7002)) }
-        assert !west.plays(5) && west.len() == 0
-        assert west.arrive(5) == Arrival.Elsewhere { zone: 2 }
-        assert east.arrive(5) == Arrival.Here { character: Character { id: 5, x: 30, y: 500, data: std.bytes.of_str("sword, shield") } }
+        let .Go { zone, last } = west.cross(atlas, d, hero(5, 995, "sword, shield"), 0) else { assert false; return }
+        assert zone == 2 && west.admit(5, .Some(last.clone())) == Arrival.Elsewhere { zone: 2 }
+        let .Here { character, .. } = east.admit(5, .Some(last)) else { assert false; return }
+        assert character == Character { id: 5, x: 30, y: 500, data: std.bytes.of_str("sword, shield") }
     }
 }
 
-test "logging out and in keeps the character where it was" {
-    provide { store.Memory, std.sys.Random.Live } {
-        let r = Roster.new(1)?
-        assert r.create(hero(5, 100, "sword")) is .Here
-        assert r.send(hero(5, 640, "axe"), 1) == Departure.Gone { zone: 1 }
-        assert r.len() == 0
-        assert r.arrive(5) == Arrival.Here { character: hero(5, 640, "axe") }
-        assert r.settle(5) is .NotHeld && r.unsettled().is_empty()
-    }
-}
-
-test "a new character never overwrites an old one" {
-    provide { store.Memory, std.sys.Random.Live } {
-        let west = Roster.new(1)?
-        let east = Roster.new(2)?
-        assert west.create(hero(5, 100, "sword")) is .Here
-        assert east.create(hero(5, 1, "")) == Arrival.Elsewhere { zone: 1 }
-        assert west.send(hero(5, 100, "sword"), 1) is .Gone
-        assert west.create(hero(5, 1, "")) == Arrival.Here { character: hero(5, 100, "sword") }
-    }
-}
-
-test "a trade is saved for both players or for neither" {
-    provide { store.Memory, std.sys.Random.Live } {
-        let old = Roster.new(1)?
-        assert old.create(hero(1, 0, "sword")) is .Here
-        assert old.create(hero(2, 0, "gold")) is .Here
-        assert old.save([hero(1, 0, "gold"), hero(2, 0, "sword")]) is .Stored
-
-        // Another server takes over zone 1 and player 2 reconnects to it.
-        let new = Roster.new(1)?
-        assert new.arrive(2) is .Here
-        assert old.save([hero(1, 0, "gold, sword"), hero(2, 0, "")]) == Saving.Lost { character: 2, zone: 1 }
-        assert new.arrive(1) == Arrival.Here { character: hero(1, 0, "gold") }
-        assert old.save([hero(1, 0, "everything")]) == Saving.Lost { character: 1, zone: 1 }
-        assert old.save([hero(1, 0, "everything")]) == Saving.NotHeld { character: 1 }
-        assert old.len() == 0
+test "two servers for one zone never write the same claim" {
+    provide { std.sys.Random.Live } {
+        let a = Zone.new(1)?
+        let b = Zone.new(1)?
+        assert a.keep(hero(5, 1, "")) != b.keep(hero(5, 1, ""))
+        assert a.admit(5, .Some([9, 9])) is .Unreadable
     }
 }
 
@@ -96,16 +63,6 @@ test "records survive the trip and nonsense is refused" {
     for n in 0u64..21 { assert Record.decode(d[0..n]) is .None }
     d[0] = 2
     assert Record.decode(d) is .None
-}
-
-test "a store full of nonsense lets nobody in and is left alone" {
-    provide { store.Memory, std.sys.Random.Live } {
-        store.Store.save([store.Save { character: 5, version: 1, data: [9, 9] }])?
-        let r = Roster.new(1)?
-        assert r.arrive(5) is .Unreadable
-        assert r.create(hero(5, 0, "")) is .Unreadable
-        assert (store.Store.load(5)?).map { move s => s.version } == .Some(1u64)
-    }
 }
 
 test "gates that would trap a player are refused" {
