@@ -170,6 +170,12 @@ priv fn Market.audit(m: Market) {
         assert s.trades >= m.promised[c - 1]
     }
     assert coins == COINS
+    // Nobody waits for a save that nobody is making.
+    for shop in m.shops {
+        for c in 1..CAST + 1 {
+            if shop.books.pages.get_view(c) is .Some(p) { assert p.saving == 0 || shop.books.batches.contains(p.saving) }
+        }
+    }
 }
 
 test "coins survive trades, handoffs, crashes and a failing database" (seed: u64) {
@@ -184,7 +190,7 @@ test "coins survive trades, handoffs, crashes and a failing database" (seed: u64
     // Coins fit in a byte and trade counts in two.
     for _ in 0..STEPS {
         // The second server of each zone is a rare sight, or nobody would ever get to trade.
-        let s = if m.roll(200) == 0 { m.roll(4) } else { m.roll(2) * 2 }
+        let s = if m.roll(40) == 0 { m.roll(4) } else { m.roll(2) * 2 }
         let what = m.roll(1000)
         if what == 0 {
             // The server dies. What it had sent may still arrive.
