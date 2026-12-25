@@ -11,6 +11,7 @@
 /// the player is: check their login first.
 namespace cluster
 
+@derive(Copy)
 pub struct Zone {
     id: u32,
     /// Random per process. Without it, two servers that both think they are this zone would write
