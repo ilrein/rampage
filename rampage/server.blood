@@ -111,6 +111,9 @@ pub fn Server.new<G>(move game: G, key: [u8; 32], number: u32, config: Config) -
     }
 }
 
+/// How many times a second the world moves.
+pub fn Server.tick_hz<G: Game>(s: Server<G>) -> u16 { s.config.tick_hz }
+
 pub fn Server.players<G>(s: Server<G>) -> u64 { s.sessions.len() }
 
 priv fn Server.waiting_for<G>(s: Server<G>, character: u64) -> Option<u64> {
