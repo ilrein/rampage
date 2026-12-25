@@ -1,71 +1,277 @@
-/// The books against a database that loses its connection, with players coming and going.
+/// The books against a database that loses its connection, with players coming, going and trading.
 namespace rampage.tests
 
-test "no character is ever lost, copied or rolled back" (seed: u64, mut t: std.Tape) {
+/// What a character is in these tests.
+@derive(Copy, Eq, Show)
+priv struct Purse {
+    /// Changes hands but is never made or destroyed.
+    gold: u64,
+    /// Only ever grows, so less of it means a rollback.
+    xp: u64 = 0,
+    /// The number of their latest trade.
+    trade: u64 = 0,
+}
+
+priv fn Purse.bytes(p: Purse) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u64_le(p.gold)
+    d.push_u64_le(p.xp)
+    d.push_u64_le(p.trade)
+    d
+}
+
+priv fn Purse.read(d: [u8]) -> Purse {
+    Purse { gold: std.bytes.load_u64_le(d, 0), xp: std.bytes.load_u64_le(d, 8), trade: std.bytes.load_u64_le(d, 16) }
+}
+
+@derive(Copy)
+priv struct Row {
+    version: u64,
+    purse: Purse,
+}
+
+/// Does what `store.Store.save` promises: all or nothing, and a repeat of what's stored succeeds.
+priv fn write_rows(mut rows: Map<u64, Row>, records: [rampage.Record]) -> bool {
+    let repeat = true
+    let fits = true
+    for r in records {
+        let have = rows.lookup(r.character) ?? Row { version: 0, purse: Purse { gold: 0 } }
+        if have.version != r.version || have.purse != Purse.read(r.data) { repeat = false }
+        if have.version + 1 != r.version { fits = false }
+    }
+    if repeat { return true }
+    if !fits { return false }
+    for r in records { rows.insert(r.character, Row { version: r.version, purse: Purse.read(r.data) }) }
+    true
+}
+
+priv const PEOPLE: u64 = 5
+priv const GOLD: u64 = 100
+
+priv fn total(rows: Map<u64, Row>) -> u64 {
+    let sum: u64 = 0
+    for r in rows.values() { sum += r.purse.gold }
+    sum
+}
+
+test "no character or coin is ever lost, copied or rolled back" (seed: u64, mut t: std.Tape) {
     let b = rampage.Books.new()
-    let stored: Map<u64, (u64, u64)> = Map.new()
-    // What each online player owns. It only ever grows, so going backwards means a rollback.
-    let owns: Map<u64, u64> = Map.new()
-    let best: Map<u64, u64> = Map.new()
+    let rows: Map<u64, Row> = Map.new()
+    for c in 1..=PEOPLE { rows.insert(c, Row { version: 1, purse: Purse { gold: GOLD } }) }
+    // Who plays here, and what they have now.
+    let here: Map<u64, Purse> = Map.new()
+    // What they left with, unless the books said that it no longer counts.
+    let left: Map<u64, Purse> = Map.new()
+    let told: Vec<(u64, u64, u64)> = []
+    let undone: Vec<(u64, u64, u64)> = []
+    let trades: u64 = 0
     let queue: Vec<rampage.Work> = []
     let now: u64 = 1
-    for step in 0..120u64 {
+    // Some runs have no rival zones, so that long chains of trades build up.
+    let rivals = t.bool()
+    for step in 0..200u64 {
         now += 400_000_000
         // The last stretch lets everything settle, over a healthy connection.
-        let calm = step >= 90
-        let who = 1 + t.pick(3)
-        let act = if calm { 9 } else { t.pick(6) }
-        if act == 0 {
-            if !b.want(who) { assert owns.contains(who) }
-        } else if act == 1 && owns.contains(who) {
-            owns.insert(who, (owns.lookup(who) ?? 0) + 1)
-        } else if act == 2 && owns.contains(who) {
-            b.save(who, std.bytes.of_str("${owns.lookup(who) ?? 0}"))
+        let calm = step >= 150
+        let who = 1 + t.pick(PEOPLE)
+        let act = if calm { 99 } else { t.pick(12) }
+        if act <= 2 {
+            assert b.want(who) == !here.contains(who)
+        } else if act == 3 && here.lookup(who) is .Some(p) {
+            here.insert(who, Purse { xp: p.xp + 1, ..p })
+        } else if act == 4 && here.lookup(who) is .Some(p) {
+            b.save(who, p.bytes())
+        } else if act == 5 && here.lookup(who) is .Some(p) {
+            here.remove(who)
+            left.insert(who, p)
+            b.leave(who, p.bytes())
+        } else if act == 6 && rivals && rows.lookup(who) is .Some(r) {
+            // Another zone takes the character over, and so writes a version of its own.
+            rows.insert(who, Row { version: r.version + 1, ..r })
+        } else if act >= 7 && act < 99 {
+            let other = 1 + t.pick(PEOPLE)
+            match (here.lookup(who), here.lookup(other)) {
+                (.Some(p), .Some(q)) if who != other => {
+                    trades += 1
+                    let sum = t.pick(p.gold + 1)
+                    let after_p = Purse { gold: p.gold - sum, trade: trades, ..p }
+                    let after_q = Purse { gold: q.gold + sum, trade: trades, ..q }
+                    here.insert(who, after_p)
+                    here.insert(other, after_q)
+                    told.push((std.num.min(who, other), std.num.max(who, other), trades))
+                    assert b.trade(who, after_p.bytes(), other, after_q.bytes())
+                }
+                _ => assert !b.trade(who, [], other, [])
+            }
         }
-        if act == 3 || calm {
-            let first = if calm { 1u64 } else { who }
-            let last = if calm { 3u64 } else { who }
-            for c in first..=last {
-                let .Some(n) = owns.remove(c) else { continue }
-                b.leave(c, std.bytes.of_str("$n"))
-                best.insert(c, n)
+        if calm {
+            for c in 1..=PEOPLE {
+                let .Some(p) = here.remove(c) else { continue }
+                left.insert(c, p)
+                b.leave(c, p.bytes())
             }
         }
         b.tick(now)
-        for w in std.mem.take(mut b.work) { queue.push(w.clone()) }
-        if queue.len() == 0 || (!calm && t.pick(2) == 0) { continue }
-        let job = queue.remove(0)?
-        let up = calm || t.pick(3) != 0
-        match job {
-            .Load { character } => {
-                if !up { b.load_failed(character); continue }
-                let (version, n) = stored.lookup(character) ?? (0, 0)
-                // The heart of it: what a player gets back is all they left with.
-                assert n == (best.lookup(character) ?? 0)
-                assert !owns.contains(character)
-                b.loaded(character, version)
-                owns.insert(character, n)
-            }
-            .Save { character, version, data } => {
-                if !up { b.save_failed(character, now); continue }
-                assert version == (stored.lookup(character) ?? (0, 0)).0 + 1
-                stored.insert(character, (version, std.num.parse_u64(data.to_str()?)?))
-                b.saved(character)
+        for w in move std.mem.take(mut b.work) { queue.push(move w) }
+        let jobs: u64 = if calm { queue.len() } else { t.pick(3) }
+        for _ in 0..jobs {
+            if queue.len() == 0 { break }
+            let up = calm || t.pick(3) != 0
+            match queue.remove(0)? {
+                .Load { character } => {
+                    if !up { b.load_failed(character); continue }
+                    let .Some(r) = rows.lookup(character) else { return assert false }
+                    assert !here.contains(character)
+                    // The heart of it: what a player gets back is all they left with.
+                    if left.remove(character) is .Some(p) { assert r.purse == p }
+                    b.loaded(character, r.version)
+                    here.insert(character, r.purse)
+                }
+                .Save { ticket, records } => {
+                    // When the connection breaks, the save may or may not have been carried out.
+                    let stored = (up || t.bool()) && write_rows(mut rows, records)
+                    // Whenever the server dies, this is all that remains, so it must add up.
+                    assert total(rows) == PEOPLE * GOLD
+                    if !up {
+                        b.save_failed(ticket, now)
+                    } else if stored {
+                        for pair in b.saved(ticket).trades {
+                            let at = told.find_index { x => x.0 == pair.0 && x.1 == pair.1 }
+                            let .Some(i) = at else {
+                                assert undone.any { x => x.0 == pair.0 && x.1 == pair.1 }
+                                continue
+                            }
+                            let (x, y, n) = told.remove(i)?
+                            // Told only once both have it.
+                            for c in [x, y] {
+                                let .Some(r) = rows.lookup(c) else { return assert false }
+                                assert r.purse.trade >= n
+                                told.retain { u => u.0 != x || u.1 != y || u.2 > r.purse.trade }
+                            }
+                        }
+                    } else {
+                        let gone = b.stale(ticket)
+                        assert gone.len() > 0
+                        for c in gone {
+                            here.remove(c)
+                            left.remove(c)
+                            assert !b.is_online(c)
+                            // An earlier trade of theirs may be in a save that is still under way.
+                            for u in told { if u.0 == c || u.1 == c { undone.push(u) } }
+                            told.retain { u => u.0 != c && u.1 != c }
+                        }
+                    }
+                }
             }
         }
     }
     assert queue.len() == 0 && b.is_settled()
+    // Everyone who left is stored as they were, and every trade was either announced or undone.
+    for c in 1..=PEOPLE {
+        let .Some(r) = rows.lookup(c) else { return assert false }
+        if left.lookup(c) is .Some(p) { assert r.purse == p }
+    }
+    assert told.len() == 0
+}
+
+/// Takes out the only piece of work, which must be a save, and answers its ticket and whom it covers.
+priv fn only_save(mut b: rampage.Books) -> (u64, Vec<u64>) fails { std.NotFound } {
+    let work = std.mem.take(mut b.work)
+    assert work.len() == 1
+    match work.pop()? {
+        .Save { ticket, records } => {
+            let who: Vec<u64> = records.map { r => r.character }
+            who.sort()
+            (ticket, move who)
+        }
+        .Load { .. } => fail std.NotFound {}
+    }
+}
+
+/// Books in which characters 1 to `count` are online.
+priv fn all_online(count: u64) -> rampage.Books {
+    let b = rampage.Books.new()
+    for c in 1..=count {
+        assert b.want(c)
+        b.loaded(c, 1)
+    }
+    b.work.clear()
+    b
 }
 
 test "a character another zone took is dropped, not saved over" {
-    let b = rampage.Books.new()
-    assert b.want(7)
-    b.loaded(7, 4)
-    assert b.is_online(7) && !b.want(7)
-    b.save(7, [1])
-    b.lost(7)
-    assert !b.is_online(7)
-    b.work.clear()
-    b.leave(7, [2])
+    let b = all_online(1)
+    assert b.is_online(1) && !b.want(1)
+    b.save(1, [1])
+    let (ticket, _) = only_save(mut b)?
+    assert b.stale(ticket) == [1]
+    assert !b.is_online(1)
+    b.leave(1, [2])
+    assert b.is_settled()
+}
+
+test "a trade waits for an older save, and then takes both at once" {
+    let b = all_online(2)
+    b.save(1, [1])
+    let (older, _) = only_save(mut b)?
+    assert b.trade(1, [2], 2, [3])
+    // A save of only one of them would tear the trade apart.
+    b.save(2, [4])
+    b.leave(2, [5])
+    assert b.work.len() == 0
+    assert b.saved(older) == rampage.Stored { characters: [1], trades: [] }
+    let (both, who) = only_save(mut b)?
+    assert who == [1, 2]
+    assert b.saved(both).trades == [(1, 2)]
+    assert b.is_online(1) && !b.is_online(2)
+}
+
+test "trading on before the first trade is stored works, and is undone with it" {
+    let b = all_online(4)
+    assert b.trade(1, [1], 2, [1])
+    let (first, _) = only_save(mut b)?
+    assert b.trade(2, [2], 3, [2])
+    assert b.trade(3, [3], 4, [3])
+    assert b.work.len() == 0
+    let gone = b.stale(first)
+    gone.sort()
+    assert gone == [1, 2, 3, 4]
+    assert b.is_settled()
+}
+
+test "someone waiting to log in gets the stored character after a refused trade" {
+    let b = all_online(2)
+    assert b.trade(1, [1], 2, [1])
+    let (ticket, _) = only_save(mut b)?
+    b.leave(2, [2])
+    assert b.want(2)
+    let _ = b.stale(ticket)
+    assert b.work.len() == 1
+    b.loaded(2, 1)
+    assert b.is_online(2) && !b.is_online(1)
+}
+
+test "a failed save is repeated exactly" {
+    let b = all_online(1)
+    b.save(1, [1])
+    let (ticket, _) = only_save(mut b)?
+    b.save(1, [2])
+    b.save_failed(ticket, 5)
+    b.tick(6)
+    assert b.work.len() == 0
+    b.tick(2_000_000_000)
+    let work = std.mem.take(mut b.work)
+    match work.pop()? {
+        .Save { ticket: again, records } => {
+            assert again == ticket
+            assert records == [rampage.Record { character: 1, version: 2, data: [1] }]
+        }
+        .Load { .. } => assert false
+    }
+}
+
+test "a character nobody played is put back unchanged" {
+    let b = all_online(1)
+    b.put_back(1)
     assert b.is_settled()
 }
