@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rampage: an MMO server framework in Blood</title>
+<meta name="description" content="You write the rules of the game. Rampage runs the world, for thousands of players at once. An open source experiment, written in Blood.">
+<meta name="theme-color" content="#e92f3f">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Rampage: an MMO server framework in Blood">
+<meta property="og:description" content="You write the rules of the game. Rampage runs the world, for thousands of players at once.">
+<meta property="og:url" content="https://ilrein.github.io/rampage/">
+<meta property="og:image" content="https://ilrein.github.io/rampage/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://ilrein.github.io/rampage/">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/gabarito.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="site.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the text</a>
+
+<header id="top">
+  <canvas id="herd" role="img" aria-label="Thousands of little players on a red meadow, standing together so that they spell Rampage"></canvas>
+  <nav aria-label="Main">
+    <a class="name" href="#top"><img src="icon.svg" alt="" width="34" height="34">Rampage</a>
+    <div>
+      <a class="wide" href="#rules">Write a game</a>
+      <a class="wide" href="#world">The world</a>
+      <a class="wide" href="#speed">Speed</a>
+      <a class="wide" href="#status">What works</a>
+      <a class="button light" href="https://github.com/ilrein/rampage">GitHub</a>
+    </div>
+  </nav>
+  <div id="pitch">
+    <div>
+      <h1>A world for thousands of players, written in Blood</h1>
+      <p>You write the rules of the game. Rampage runs the world. It’s an open source server framework in <a href="https://github.com/anomalyco/blood">Blood</a>, the new language from the makers of OpenCode.</p>
+    </div>
+    <div class="do">
+      <a class="button" href="#run">Run it yourself</a>
+      <p><b><span id="many">3,000</span> players</b> are standing up there. One server ran 3,000 in a field 100 metres wide, all in the same fight. You’re the wolf.</p>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+<p class="notice"><b>This is an experiment.</b> Blood is early pre-alpha, and so is Rampage. Nobody has audited the encryption, so don’t run it for real players yet.</p>
+
+<section id="rules" class="band">
+  <div class="text">
+    <h2>A game is four functions</h2>
+    <p>Someone enters. Time passes. Someone speaks. Someone is saved. Write those, and you have a world people can log in to.</p>
+    <p>They can’t reach the network, a file or the clock, and Blood’s compiler checks that. So a game rule never makes the world wait, and a test can replay any moment exactly.</p>
+    <h3>Rampage does the rest</h3>
+    <ul class="ticks">
+      <li>Logs players in and encrypts their traffic</li>
+      <li>Runs the world 20 times a second</li>
+      <li>Sends each player what is near them</li>
+      <li>Delivers chat, whispers and guild talk</li>
+      <li>Saves characters to SQLite or PostgreSQL</li>
+    </ul>
+    <p><a href="https://github.com/ilrein/rampage/tree/main/examples/arena">See a whole game: wolves, gold, trading and guilds</a></p>
+  </div>
+  <pre class="code" tabindex="0" aria-label="A game in Blood"><code><i>struct</i> Meadow {}
+
+<i>impl</i> rampage.Game <i>for</i> Meadow {
+    <s>// Someone enters. `saved` is what `save` answered last time.</s>
+    <i>fn</i> <b>join</b>(<i>mut</i> _g: Self, w: rampage.World, _character: u64,
+            saved: Option&lt;Vec&lt;u8&gt;&gt;) -&gt; rampage.Entity {
+        <i>let</i> x = <i>if</i> saved <i>is</i> .Some(d) {
+            std.bytes.load_u32_le(d, 0).to_i32()
+        } <i>else</i> { w.size / 2 }
+        rampage.Entity { kind: 1, hp: 100, x, y: w.size / 2 }
+    }
+
+    <s>// One tick of the world. Everyone's inputs are already in.</s>
+    <i>fn</i> <b>tick</b>(<i>mut</i> _g: Self, <i>mut</i> w: rampage.World) {
+        <i>for</i> i <i>in</i> 0..w.entities.len() {
+            w.entities[i].x += w.entities[i].input.dx.to_i32()
+        }
+    }
+
+    <s>// A player spoke. Everyone within 20 metres hears it.</s>
+    <i>fn</i> <b>message</b>(<i>mut</i> _g: Self, <i>mut</i> w: rampage.World,
+               from: u32, lane: u64, bytes: [u8]) {
+        <i>let</i> .Some(at) = w.find(from) <i>else</i> { <i>return</i> }
+        <i>let</i> e = w.entities[at]
+        w.tell_near(e.x, e.y, 20_000, lane, bytes)
+    }
+
+    <s>// What to remember about a player.</s>
+    <i>fn</i> <b>save</b>(_g: Self, e: rampage.Entity) -&gt; Vec&lt;u8&gt; {
+        <i>let</i> d: Vec&lt;u8&gt; = []
+        d.push_u32_le(e.x.to_u32())
+        d
+    }
+}</code></pre>
+</section>
+
+<section id="world" class="sun">
+  <canvas id="near" tabindex="0" role="application" aria-label="A field with 900 players. Move yours with the pointer or the arrow keys to see who the server would tell you about."></canvas>
+  <div class="band">
+    <div class="text">
+      <h2>You hear about who is near</h2>
+      <p>Telling everyone about everyone is what melts a server. Rampage sends you the players within 40 metres. Where a crowd gathers, you get the closest 200, and only what changed since the last picture you confirmed.</p>
+    </div>
+    <div class="count">
+      <p><strong id="seen">0</strong> players sent to you</p>
+      <p><strong id="unseen">900</strong> left out</p>
+      <p id="full" hidden>That’s a crowd. You get the closest 200.</p>
+      <p class="hint">Move through the field, right into the market.</p>
+    </div>
+  </div>
+</section>
+
+<section id="border" class="night">
+  <div class="band">
+    <div class="text">
+      <h2>One world, more servers than one</h2>
+      <p>Split a big world into zones, each run by its own server. The blue light is where one ends and the next begins. You can see across it, talk across it, fight and trade across it, or just walk through.</p>
+    </div>
+    <figure>
+      <video id="film" src="crossing.mp4" poster="crossing.jpg" width="1440" height="864" muted loop playsinline controls preload="none" aria-label="The example game in a browser. A player walks east through a band of blue light, and the status line changes from server 1 to server 2."></video>
+      <figcaption>Recorded from the example game in a browser, with 70 bots for company. Watch the top left: server 1 becomes server 2.</figcaption>
+    </figure>
+    <ul class="three">
+      <li><h3>Never in two places</h3>Your character is stored before the next server lets you in.</li>
+      <li><h3>Your guild comes along</h3>Guild chat and whispers find you on either side, even halfway through the light.</li>
+      <li><h3>One owner for everything</h3>What you see over there is a picture. The server that owns a wolf decides if you hit it.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="care" class="band">
+  <h2>Built for the worst moment</h2>
+  <div class="tiles">
+    <article class="red">
+      <svg viewBox="0 0 400 210" aria-hidden="true">
+        <use href="#guy" transform="translate(92 112) scale(1.5)" fill="#fff3e6"/><use href="#guy" transform="translate(308 112) scale(-1.5 1.5)" fill="#ffb0aa"/>
+        <g fill="#4a0313" opacity=".5"><ellipse cx="190" cy="122" rx="25" ry="18"/><ellipse cx="228" cy="128" rx="25" ry="18"/></g>
+        <g fill="#ffc53d" stroke="#8a4b05" stroke-width="4"><ellipse cx="180" cy="110" rx="25" ry="18"/><ellipse cx="218" cy="116" rx="25" ry="18"/><ellipse cx="198" cy="92" rx="25" ry="18"/></g>
+      </svg>
+      <h3>Nobody copies a sword</h3>
+      <p>When something passes between two players, both are saved in one database transaction, or neither is. That holds even when they stand on two servers and one of them crashes.</p>
+    </article>
+    <article class="blush">
+      <svg viewBox="0 0 400 210" aria-hidden="true">
+        <path d="M112 62h200l44 34v84H156z" fill="#8a2b33" opacity=".45"/>
+        <rect x="100" y="50" width="200" height="120" rx="12" fill="#fff3e6"/><path d="M100 64l100 66 100-66" fill="none" stroke="#4d0716" stroke-width="6" stroke-linejoin="round"/>
+        <circle cx="200" cy="124" r="25" fill="#dc1f38"/><path d="M190 124v-7a10 10 0 0 1 20 0v7" fill="none" stroke="#fff3e6" stroke-width="5"/><rect x="186" y="121" width="28" height="18" rx="4" fill="#fff3e6"/>
+      </svg>
+      <h3>Every packet is sealed</h3>
+      <p>The game server never sees a password. It takes a ticket that works once, for one character, for a short time. After that, all traffic is encrypted, and a copied packet is refused.</p>
+    </article>
+    <article class="dark">
+      <svg viewBox="0 0 400 210" aria-hidden="true">
+        <g fill="#fff3e6"><use href="#guy" transform="translate(60 112)" opacity=".25"/><use href="#guy" transform="translate(112 112) scale(1.1)" opacity=".4"/><use href="#guy" transform="translate(172 112) scale(1.2)" opacity=".6"/></g>
+        <use href="#guy" transform="translate(246 112) scale(1.5)" fill="#ffc53d"/>
+        <path d="M322 78v68m22-68v68" stroke="#fff3e6" stroke-width="12" stroke-linecap="round"/>
+      </svg>
+      <h3>Slow motion, not stutter</h3>
+      <p>When a battle is too big for the machine, time slows down for everyone, to a quarter of its speed at most. The idea comes from EVE Online.</p>
+    </article>
+  </div>
+  <dl>
+    <div><dt>The server decides</dt><dd>Players send which way they push the stick, never where they are. A modified client can’t teleport.</dd></div>
+    <div><dt>Fair hits</dt><dd>The world remembers the last half second, so a game can judge a blow by what the attacker saw.</dd></div>
+    <div><dt>Chat always arrives</dt><dd>Positions may get lost, because newer ones follow. Chat, loot and trades arrive once, in order.</dd></div>
+    <div><dt>Saves never block</dt><dd>A server that froze and came back can’t undo what happened since.</dd></div>
+    <div><dt>Every core works</dt><dd>Your rules run on one thread, so they stay simple. Then all cores build and send the snapshots.</dd></div>
+    <div><dt>Strangers cost nothing</dt><dd>The server keeps nothing about a player until they show a valid ticket, so forged addresses can’t fill it up.</dd></div>
+  </dl>
+  <p class="after">The tests run real servers and clients on a simulated network that drops up to one packet in three. They crash servers in the middle of trades, then count the gold.</p>
+</section>
+
+<section id="speed" class="forest">
+  <div class="band">
+    <div class="text">
+      <h2>3,000 players in one fight, on four cores</h2>
+      <p>Each bar is the server’s share of a 4-core cloud machine, with encryption and chat on.</p>
+    </div>
+    <ul class="bars">
+      <li><span><b>1,000 players</b> spread over 1 km</span><i style="--w:4%"></i><em>4%</em></li>
+      <li><span><b>3,000 players</b> spread over 1 km</span><i style="--w:12%"></i><em>12%</em></li>
+      <li><span><b>1,000 players</b> within 100 m</span><i style="--w:18%"></i><em>18%</em></li>
+      <li><span><b>2,000 players</b> within 100 m</span><i style="--w:51%"></i><em>51%</em></li>
+      <li class="best"><span><b>3,000 players</b> within 100 m</span><i style="--w:74.5%"></i><em>75%</em></li>
+      <li class="slow"><span><b>4,000 players</b> within 60 m</span><i style="--w:73%"></i><em>73%</em><small>10 ticks a second here, in slow motion. All the others kept their 20.</small></li>
+    </ul>
+    <p class="fine">Single runs of 8 seconds on 25 December 2026. The players were bots on the same machine, competing for the same cores, so nothing crossed the real internet. In the last test, up to 6% of the bots weren’t in the game at the end. <a href="https://github.com/ilrein/rampage#how-fast-is-it">All the numbers</a></p>
+  </div>
+</section>
+
+<section id="run" class="band">
+  <div class="text">
+    <h2>Meet yourself in the arena</h2>
+    <p>You need Linux or macOS and <a href="https://github.com/anomalyco/blood#get-started">Blood 0.0.23</a>. Open the game in a normal and a private window, and you’re two players.</p>
+  </div>
+  <div class="shell">
+    <div role="tablist" aria-label="What to run">
+      <button role="tab" id="t1" aria-controls="p1" aria-selected="true">Play the arena</button>
+      <button role="tab" id="t2" aria-controls="p2" aria-selected="false" tabindex="-1">Send in 1,000 bots</button>
+      <button role="tab" id="t3" aria-controls="p3" aria-selected="false" tabindex="-1">Run two servers</button>
+    </div>
+    <div role="tabpanel" id="p1" aria-labelledby="t1"><button class="copy">Copy</button><pre tabindex="0"><code>git clone https://github.com/ilrein/rampage
+cd rampage
+blood pkg fetch
+
+<s># The game server</s>
+blood run --release arena.server.main
+
+<s># In a second terminal, then open http://localhost:8080</s>
+blood run --release gateway.main</code></pre></div>
+    <div role="tabpanel" id="p2" aria-labelledby="t2" hidden><button class="copy">Copy</button><pre tabindex="0"><code><s># With the game server running: 1,000 bots for 60 seconds</s>
+blood run --release arena.bots.main -- 1000 60</code></pre></div>
+    <div role="tabpanel" id="p3" aria-labelledby="t3" hidden><button class="copy">Copy</button><pre tabindex="0"><code><s># One terminal each. Watch a player cross the border and back</s>
+blood run --release zones.server.main -- 1 zones.db
+blood run --release zones.server.main -- 2 zones.db
+blood run --release zones.walker.main</code></pre></div>
+  </div>
+</section>
+
+<section id="status" class="band two">
+  <div>
+    <h2>What works</h2>
+    <ul class="ticks">
+      <li>Login, encryption and saved characters</li>
+      <li>Movement, combat, loot and trading</li>
+      <li>Chat, whispers and guilds</li>
+      <li>Worlds split over several servers</li>
+      <li>Accounts with names and passwords</li>
+      <li>Playing in a browser, with touch controls for phones</li>
+    </ul>
+  </div>
+  <div>
+    <h2>What doesn’t yet</h2>
+    <ul class="open">
+      <li>An audit of the tickets and the encryption</li>
+      <li>Tests over the real internet</li>
+      <li>HTTPS of its own: put a web server in front</li>
+      <li>Parties, friend lists and auctions</li>
+      <li>More detail for your target than for a passer-by</li>
+    </ul>
+  </div>
+</section>
+</main>
+
+<footer>
+  <canvas id="bye" role="img" aria-label="Players standing together so that they spell GG"></canvas>
+  <div class="band">
+    <p class="big">Come and break it.</p>
+    <p><a class="button light" href="https://github.com/ilrein/rampage">Rampage on GitHub</a></p>
+    <p class="fine">MIT licence. Written in <a href="https://github.com/anomalyco/blood">Blood</a>. Rampage borrows delta snapshots from Quake III, login tickets from <a href="https://github.com/mas-bandwidth/netcode">netcode</a> and slow motion from EVE Online.</p>
+  </div>
+</footer>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><g id="guy"><path d="M-6 4L52 38a22 22 0 0 0 2-34z" fill="#4a0313" opacity=".35"/><path d="M22 14A26 26 0 1 1 22-14L40 0z"/></g></defs></svg>
+</body>
+</html>

@@ -1,24 +1,39 @@
-# Rampage
+<a href="https://ilrein.github.io/rampage/"><img src="docs/banner.webp" width="100%" alt="3,000 little players stand on a red meadow and spell Rampage. A wolf runs through, they scatter, and they find their places again."></a>
 
-An experimental server framework for massively multiplayer online role-playing games, written in
-[Blood](https://github.com/anomalyco/blood).
+<h3 align="center">A world for thousands of players, written in Blood</h3>
 
-![Two browsers side by side. Ada plays on server 1 and Bram on server 2, a few metres apart. They whisper and share a guild chat.](docs/two-servers.png)
+<p align="center">
+You write the rules of the game. Rampage runs the world.<br>
+An open source framework for massively multiplayer online games, in <a href="https://github.com/anomalyco/blood">Blood</a>, the new language from the makers of OpenCode.
+</p>
 
-*One world on two servers. Ada and Bram play on different game servers. They see each other, talk, fight, trade,
-share a guild, and can walk over through the blue light.*
+<p align="center">
+<a href="https://ilrein.github.io/rampage/"><b>Website</b></a> ·
+<a href="#try-it">Try it</a> ·
+<a href="#write-a-game">Write a game</a> ·
+<a href="#how-it-works">How it works</a> ·
+<a href="#how-fast-is-it">How fast is it?</a> ·
+<a href="#whats-next">What’s next</a>
+</p>
 
-You write the rules of the game. Rampage runs the world at a fixed tick, logs players in, encrypts
-their traffic, sends each of them only what is near them, delivers chat, and saves their characters.
-
+> [!WARNING]
 > **This is an experiment.** Blood is early pre-alpha, and so is Rampage. Nobody has audited Blood's
 > cryptography or our use of it. Don't run it for real players.
+
+Rampage runs the world at a fixed tick, logs players in, encrypts their traffic, sends each of them only what is
+near them, delivers chat, and saves their characters. When one server isn't enough, it splits the world over several.
+
+![A player walks east through a band of blue light. The status line changes from server 1 to server 2, and nothing else does.](docs/crossing.webp)
+
+*The example game, in a browser. The blue light is the border between two servers. Watch the top left as the player in
+yellow walks through it: server 1 becomes server 2.*
 
 ## Try it
 
 You need Linux or macOS and Blood 0.0.23 ([how to install it](https://github.com/anomalyco/blood#get-started)).
 
 ```sh
+git clone https://github.com/ilrein/rampage && cd rampage
 blood pkg fetch                                        # once: the database packages
 blood test
 blood run --release arena.server.main                  # the example game, on UDP port 7777
@@ -79,6 +94,10 @@ In the chat, type:
 | `/g hello` | Talk to your guild |
 | `/guild list`, `leave`, `kick`, `promote`, `demote`, `lead` | Run it |
 
+![Two browsers side by side. Ada plays on server 1 and Bram on server 2, a few metres apart. They whisper and share a guild chat.](docs/two-servers.png)
+
+*Ada and Bram play on different servers. They see each other, talk, fight, trade and share a guild.*
+
 ## Write a game
 
 A game is a type that implements `rampage.Game`:
@@ -131,8 +150,8 @@ blood run --release zones.walker.main
 
 ## How it works
 
-- **The server decides.** Clients send which way they push the stick and which buttons they hold,
-  never where they are. A modified client can't teleport.
+### A crowd, without the lag
+
 - **A fixed tick**, 20 a second by default. Each tick drops silent players, runs the game's rules and
   sends one snapshot to every player. If the server falls far behind, it skips ticks and counts them.
 - **Only what is near.** A grid finds the entities within view. In a crowd, a player gets the closest
@@ -144,6 +163,13 @@ blood run --release zones.walker.main
   the snapshots.
 - **Slow motion instead of stutter.** When a battle is too big for the machine, ticks get longer, down to
   a quarter of the normal speed, and every client is told. The idea comes from EVE Online.
+
+### Fair and safe
+
+- **The server decides.** Clients send which way they push the stick and which buttons they hold,
+  never where they are. A modified client can't teleport.
+- **Fair hits.** The world remembers the last half second, so a game can judge a blow by what the attacker saw on
+  their screen, whatever their delay.
 - **Guaranteed messages.** Positions may get lost, because newer ones follow. Chat, loot and trades may not, so
   they travel in numbered lanes that arrive once and in order. A lost message in one lane doesn't hold up another.
 - **Tickets, not passwords.** The game server never sees a password. A login service that shares a key with it
@@ -152,12 +178,20 @@ blood run --release zones.walker.main
   copied packet is refused. A player whose phone changes networks just keeps playing.
 - **No memory for strangers.** Until someone proves that they receive mail at their address and shows a valid
   ticket, the server remembers nothing about them, so forged addresses can't fill it up.
+- **Limits on everyone.** What one player can send in a tick is capped, so a modified client can't slow the
+  others down.
+- **Whole-number positions**, in millimetres, so movement is the same on every machine.
+
+### Nothing lost, nothing copied
+
 - **Saves never block.** Characters are saved every 30 seconds and on leaving, by a task of its own. Each save
   carries a version number, so a server that froze and came back can't undo what happened since.
 - **Trades are all or nothing.** When something passes between two players, both are saved in one database
   transaction, or neither is. Pulling the plug at the worst moment can't copy a sword.
-- **Fair hits.** The world remembers the last half second, so a game can judge a blow by what the attacker saw on
-  their screen, whatever their delay.
+- **Promises are stored first.** Nobody hears that they founded or joined a guild before the database has it.
+
+### One world, many servers
+
 - **More than one server.** A world can be split into zones, each run by its own process. A player's last save is
   stored before the next server lets them in, so a character is never in two places.
 - **No walls between servers.** Neighbouring servers show each other who is near the border, every tick, so players see
@@ -170,10 +204,8 @@ blood run --release zones.walker.main
   servers log in to it like players do, so those lines are encrypted and guaranteed too. A message for someone who is
   just walking from one server to the next waits until they arrive. If the hall goes down, the game goes on without
   guilds and whispers until it's back.
-- **Promises are stored first.** Nobody hears that they founded or joined a guild before the database has it.
-- **Limits on everyone.** What one player can send in a tick is capped, so a modified client can't slow the
-  others down.
-- **Whole-number positions**, in millimetres, so movement is the same on every machine.
+
+### Tested by breaking it
 
 The tests run the real server and real clients on Blood's simulated network and clock, dropping up to one
 packet in three and delaying the rest by up to 120 ms. In one of them, two players keep crossing between two servers while
@@ -183,6 +215,8 @@ them breaks and the database fails, and the gold in the database must add up aft
 handoffs of a character can happen in a small model of two zones, and play long random games of trades, handoffs and
 crashes, checking after every step that no coin was copied or lost.
 
+### What's where
+
 | Folder | What's in it |
 |---|---|
 | [`rampage`](rampage) | The server, the client, the protocol and the world |
@@ -191,12 +225,15 @@ crashes, checking after every step that no coin was copied or lost.
 | [`social`](social) | Guilds and private messages across servers |
 | [`accounts`](accounts) | Names, passwords and login tickets |
 | [`gateway`](gateway), [`web`](web) | Playing in a browser |
+| [`docs`](docs) | The website, and the pictures on this page |
 | [`examples`](examples) | A small game with bots to load it, and a world on two servers |
 
 ## How fast is it?
 
 Measured on 25 December 2026 on a 4-core cloud machine, with the bots on the same machine and with encryption
 and chat on. 100% means one full core.
+
+![Bars of the server's share of a 4-core machine. 3,000 players in 100 by 100 metres took 75%.](docs/speed.svg)
 
 | Players | Field | Server CPU | Sent per player | Ticks a second |
 |---|---|---|---|---|

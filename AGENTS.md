@@ -19,4 +19,5 @@
   to a guild is announced only once it is stored, and who hears it is worked out at that moment.
 - If you change a message in `rampage/wire.blood`, raise `PROTOCOL` and update `web/protocol.js` too. `web/social.js`
   mirrors `social/items.blood`.
+- `docs/` is the website. GitHub Pages serves it as it is, without a build step. `docs/herd.js` draws the little players.
 - Build one thing at a time: two `blood build`s in one checkout can fail each other.
