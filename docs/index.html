@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rampage: an MMO server framework in Blood</title>
 <meta name="description" content="You write the rules of the game. Rampage runs the world, for thousands of players at once. An open source experiment, written in Blood.">
-<meta name="theme-color" content="#4fa654">
+<meta name="theme-color" content="#e92f3f">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Rampage: an MMO server framework in Blood">
 <meta property="og:description" content="You write the rules of the game. Rampage runs the world, for thousands of players at once.">
@@ -24,7 +24,7 @@
 <a class="skip" href="#main">Skip to the text</a>
 
 <header id="top">
-  <canvas id="herd" role="img" aria-label="Thousands of little players on a meadow, standing together so that they spell Rampage"></canvas>
+  <canvas id="herd" role="img" aria-label="Thousands of little players on a red meadow, standing together so that they spell Rampage"></canvas>
   <nav aria-label="Main">
     <a class="name" href="#top"><img src="icon.svg" alt="" width="34" height="34">Rampage</a>
     <div>
@@ -37,8 +37,8 @@
   </nav>
   <div id="pitch">
     <div>
-      <h1>The server for a world with thousands of players</h1>
-      <p>You write the rules of the game. Rampage runs the world. It’s an open source framework, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</p>
+      <h1>A world for thousands of players, written in Blood</h1>
+      <p>You write the rules of the game. Rampage runs the world. It’s an open source server framework in <a href="https://github.com/anomalyco/blood">Blood</a>, the new language from the makers of OpenCode.</p>
     </div>
     <div class="do">
       <a class="button" href="#run">Run it yourself</a>
@@ -138,29 +138,29 @@
 <section id="care" class="band">
   <h2>Built for the worst moment</h2>
   <div class="tiles">
-    <article class="coral">
+    <article class="red">
       <svg viewBox="0 0 400 210" aria-hidden="true">
-        <use href="#guy" transform="translate(92 112) scale(1.5)" fill="#fff6dc"/><use href="#guy" transform="translate(308 112) scale(-1.5 1.5)" fill="#74d0f7"/>
-        <g fill="#7d1f0e" opacity=".5"><ellipse cx="190" cy="122" rx="25" ry="18"/><ellipse cx="228" cy="128" rx="25" ry="18"/></g>
+        <use href="#guy" transform="translate(92 112) scale(1.5)" fill="#fff3e6"/><use href="#guy" transform="translate(308 112) scale(-1.5 1.5)" fill="#ffb0aa"/>
+        <g fill="#4a0313" opacity=".5"><ellipse cx="190" cy="122" rx="25" ry="18"/><ellipse cx="228" cy="128" rx="25" ry="18"/></g>
         <g fill="#ffc53d" stroke="#8a4b05" stroke-width="4"><ellipse cx="180" cy="110" rx="25" ry="18"/><ellipse cx="218" cy="116" rx="25" ry="18"/><ellipse cx="198" cy="92" rx="25" ry="18"/></g>
       </svg>
       <h3>Nobody copies a sword</h3>
       <p>When something passes between two players, both are saved in one database transaction, or neither is. That holds even when they stand on two servers and one of them crashes.</p>
     </article>
-    <article class="sky">
+    <article class="blush">
       <svg viewBox="0 0 400 210" aria-hidden="true">
-        <path d="M112 62h200l44 34v84H156z" fill="#07527a" opacity=".45"/>
-        <rect x="100" y="50" width="200" height="120" rx="12" fill="#fff6dc"/><path d="M100 64l100 66 100-66" fill="none" stroke="#123d2b" stroke-width="6" stroke-linejoin="round"/>
-        <circle cx="200" cy="124" r="25" fill="#f0512c"/><path d="M190 124v-7a10 10 0 0 1 20 0v7" fill="none" stroke="#fff6dc" stroke-width="5"/><rect x="186" y="121" width="28" height="18" rx="4" fill="#fff6dc"/>
+        <path d="M112 62h200l44 34v84H156z" fill="#8a2b33" opacity=".45"/>
+        <rect x="100" y="50" width="200" height="120" rx="12" fill="#fff3e6"/><path d="M100 64l100 66 100-66" fill="none" stroke="#4d0716" stroke-width="6" stroke-linejoin="round"/>
+        <circle cx="200" cy="124" r="25" fill="#dc1f38"/><path d="M190 124v-7a10 10 0 0 1 20 0v7" fill="none" stroke="#fff3e6" stroke-width="5"/><rect x="186" y="121" width="28" height="18" rx="4" fill="#fff3e6"/>
       </svg>
       <h3>Every packet is sealed</h3>
       <p>The game server never sees a password. It takes a ticket that works once, for one character, for a short time. After that, all traffic is encrypted, and a copied packet is refused.</p>
     </article>
-    <article class="leaf">
+    <article class="dark">
       <svg viewBox="0 0 400 210" aria-hidden="true">
-        <g fill="#fff6dc"><use href="#guy" transform="translate(60 112)" opacity=".25"/><use href="#guy" transform="translate(112 112) scale(1.1)" opacity=".4"/><use href="#guy" transform="translate(172 112) scale(1.2)" opacity=".6"/></g>
+        <g fill="#fff3e6"><use href="#guy" transform="translate(60 112)" opacity=".25"/><use href="#guy" transform="translate(112 112) scale(1.1)" opacity=".4"/><use href="#guy" transform="translate(172 112) scale(1.2)" opacity=".6"/></g>
         <use href="#guy" transform="translate(246 112) scale(1.5)" fill="#ffc53d"/>
-        <path d="M322 78v68m22-68v68" stroke="#fff6dc" stroke-width="12" stroke-linecap="round"/>
+        <path d="M322 78v68m22-68v68" stroke="#fff3e6" stroke-width="12" stroke-linecap="round"/>
       </svg>
       <h3>Slow motion, not stutter</h3>
       <p>When a battle is too big for the machine, time slows down for everyone, to a quarter of its speed at most. The idea comes from EVE Online.</p>
@@ -258,6 +258,6 @@ blood run --release zones.walker.main</code></pre></div>
   </div>
 </footer>
 
-<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><g id="guy"><path d="M-6 4L52 38a22 22 0 0 0 2-34z" fill="#07301f" opacity=".35"/><path d="M22 14A26 26 0 1 1 22-14L40 0z"/></g></defs></svg>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><g id="guy"><path d="M-6 4L52 38a22 22 0 0 0 2-34z" fill="#4a0313" opacity=".35"/><path d="M22 14A26 26 0 1 1 22-14L40 0z"/></g></defs></svg>
 </body>
 </html>

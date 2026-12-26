@@ -1,7 +1,7 @@
 // Little players, seen from above, who run in and stand together as a word. A wolf scares them off.
 
-const COLORS = ["#fff6dc", "#ffc53d", "#ff7350", "#74d0f7"];
-const SHARES = [0.52, 0.76, 0.89, 1]; // how many are of each colour, added up
+const COLORS = ["#fff3e6", "#ffb0aa", "#4d0716", "#ffc53d"];
+const SHARES = [0.62, 0.83, 0.93, 1]; // how many are of each colour, added up
 const TURNS = 32; // directions a figure can face
 const LIGHT = [0.94, 0.62]; // where shadows fall, per unit of height
 
@@ -38,7 +38,7 @@ export function drawFigures(r, colors = COLORS) {
       g.fill();
       g.clip();
       g.rotate(-i / TURNS * Math.PI * 2);
-      g.fillStyle = "#0a2a1c2e"; // the side away from the sun
+      g.fillStyle = "#4a03132e"; // the side away from the sun
       g.beginPath();
       g.arc(0, 0, r * 2, 0, 7);
       g.arc(-r * 0.4, -r * 0.34, r * 1.08, 0, 7, true);
@@ -51,7 +51,7 @@ export function drawFigures(r, colors = COLORS) {
 
 function drawShadow(r) {
   const w = Math.ceil(r * 6), c = sheet(w, w), g = c.getContext("2d");
-  g.strokeStyle = "#07301f";
+  g.strokeStyle = "#4a0313";
   g.lineCap = "round";
   g.lineWidth = r * 1.8;
   g.beginPath();
@@ -67,14 +67,14 @@ export function drawWolf(g, x, y, angle, size) {
     g.translate(x + (shadow ? size * 0.5 : 0), y + (shadow ? size * 0.36 : 0));
     g.rotate(angle);
     g.scale(size, size);
-    g.fillStyle = shadow ? "#07301f66" : "#4b5663";
+    g.fillStyle = shadow ? "#4a031388" : "#2b0a11";
     g.beginPath(); // tail
     g.moveTo(-0.7, -0.16); g.quadraticCurveTo(-1.3, -0.24, -1.7, 0.06); g.quadraticCurveTo(-1.2, 0.2, -0.7, 0.16);
     g.fill();
     g.beginPath(); // body
     g.ellipse(-0.05, 0, 0.92, 0.42, 0, 0, 7);
     g.fill();
-    if (!shadow) g.fillStyle = "#74808d";
+    if (!shadow) g.fillStyle = "#571b28";
     g.beginPath(); // ears back, snout forward
     g.moveTo(1.42, 0); g.lineTo(0.86, 0.3); g.lineTo(0.4, 0.5); g.lineTo(0.55, 0);
     g.lineTo(0.4, -0.5); g.lineTo(0.86, -0.3);
@@ -87,13 +87,13 @@ export function drawWolf(g, x, y, angle, size) {
   }
 }
 
-/** A meadow in low sun. `keep` answers whether a spot is free for something to grow. */
+/** A red meadow in low sun. `keep` answers whether a spot is free for something to grow. */
 export function drawMeadow(g, w, h, unit, seed = 5, keep = () => true) {
   const roll = dice(seed);
   const light = g.createLinearGradient(0, 0, w, h);
-  light.addColorStop(0, "#4fa654");
-  light.addColorStop(0.55, "#2f8a50");
-  light.addColorStop(1, "#1d6d49");
+  light.addColorStop(0, "#e92f3f");
+  light.addColorStop(0.55, "#c9162f");
+  light.addColorStop(1, "#a00c28");
   g.fillStyle = light;
   g.fillRect(0, 0, w, h);
   const tile = unit * 9;
@@ -104,13 +104,13 @@ export function drawMeadow(g, w, h, unit, seed = 5, keep = () => true) {
     const x = roll() * w, y = roll() * h, kind = roll(), s = unit * (0.6 + roll() * 0.6);
     if (!keep(x, y)) { roll(); continue; }
     if (kind < 0.82) { // grass
-      g.strokeStyle = kind < 0.5 ? "#7cc46a99" : "#17593b99";
+      g.strokeStyle = kind < 0.5 ? "#ff7d7a99" : "#8c0a24aa";
       g.lineWidth = Math.max(1, unit * 0.13);
       g.beginPath();
       for (const lean of [-0.5, 0, 0.5]) { g.moveTo(x, y); g.lineTo(x + lean * s, y - s * 0.9); }
       g.stroke();
     } else if (kind < 0.965) { // flowers
-      g.fillStyle = kind < 0.87 ? "#fff6dc" : kind < 0.93 ? "#ffd977" : "#ffb3a0";
+      g.fillStyle = kind < 0.87 ? "#fff6dc" : kind < 0.93 ? "#ffb9b3" : "#ffb9b3";
       for (let k = 0; k < 3; k++) {
         g.beginPath();
         g.arc(x + (k - 1) * s * 0.7, y + Math.sin(i + k * 2) * s * 0.6, unit * 0.17, 0, 7);
@@ -119,9 +119,9 @@ export function drawMeadow(g, w, h, unit, seed = 5, keep = () => true) {
       roll();
     } else { // a stone
       const lean = roll() * 3;
-      g.fillStyle = "#07301f55";
+      g.fillStyle = "#4a031366";
       g.beginPath(); g.ellipse(x + s * 0.4, y + s * 0.3, s * 0.75, s * 0.5, lean, 0, 7); g.fill();
-      g.fillStyle = "#a9bfae";
+      g.fillStyle = "#f0a09b";
       g.beginPath(); g.ellipse(x, y, s * 0.7, s * 0.45, lean, 0, 7); g.fill();
     }
   }

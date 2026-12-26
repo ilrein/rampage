@@ -1,10 +1,10 @@
-<a href="https://ilrein.github.io/rampage/"><img src="docs/banner.webp" width="100%" alt="3,000 little players stand on a meadow and spell Rampage. A wolf runs through, they scatter, and they find their places again."></a>
+<a href="https://ilrein.github.io/rampage/"><img src="docs/banner.webp" width="100%" alt="3,000 little players stand on a red meadow and spell Rampage. A wolf runs through, they scatter, and they find their places again."></a>
 
-<h3 align="center">The server for a world with thousands of players</h3>
+<h3 align="center">A world for thousands of players, written in Blood</h3>
 
 <p align="center">
 You write the rules of the game. Rampage runs the world.<br>
-An open source framework for massively multiplayer online games, written in <a href="https://github.com/anomalyco/blood">Blood</a>.
+An open source framework for massively multiplayer online games, in <a href="https://github.com/anomalyco/blood">Blood</a>, the new language from the makers of OpenCode.
 </p>
 
 <p align="center">

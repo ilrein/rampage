@@ -44,9 +44,9 @@ document.fonts.load("900 100px Gabarito", "RAMPAGE").finally(() => {
   const draw = () => {
     queued = false;
     const w = canvas.width, h = canvas.height;
-    g.fillStyle = "#ffc53d";
+    g.fillStyle = "#ffc9c4";
     g.fillRect(0, 0, w, h);
-    g.fillStyle = "#ffe39a";
+    g.fillStyle = "#fff3ee";
     g.beginPath();
     g.arc(me.x * k, me.y * k, VIEW * k, 0, 7);
     g.fill();
@@ -68,9 +68,9 @@ document.fonts.load("900 100px Gabarito", "RAMPAGE").finally(() => {
     canvas.height = canvas.clientHeight * dpr;
     k = canvas.width / SIDE;
     const r = Math.max(2.1 * dpr, k * 0.68);
-    bright = drawFigures(r, ["#123d2b"]);
-    pale = drawFigures(r, ["#e9a91d"]);
-    mine = drawFigures(r * 2.1, ["#f0512c"]);
+    bright = drawFigures(r, ["#4d0716"]);
+    pale = drawFigures(r, ["#f0928d"]);
+    mine = drawFigures(r * 2.1, ["#dc1f38"]);
     draw();
   };
   const move = (x, y) => {
