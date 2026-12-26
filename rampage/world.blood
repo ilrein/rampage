@@ -51,6 +51,8 @@ pub struct World {
     mail: Vec<Mail>,
     /// Pairs of players' entity ids between whom something passed since the server last looked.
     trades: Vec<(u32, u32)>,
+    /// Characters in the middle of a trade with someone on another server. See `World.is_promised`.
+    priv promised: Set<u64>,
     /// One for each of `entities`, in the same order.
     priv trails: Vec<Trail>,
     /// Entities that have a name: all players, and whatever else the game names with `World.name`.
@@ -73,7 +75,7 @@ pub fn World.new(size: i32, want_cell: i32) -> World requires size > 0 && want_c
     let cell = std.num.max(want_cell, size / 256 + 1)
     let side = (size / cell).to_u64() + 1
     World {
-        entities: [], size, tick: 0, mail: [], trails: [], names: Map.new(), trades: [], slots: Map.new(), next_id: 1, cell, side, open: false,
+        entities: [], size, tick: 0, mail: [], trails: [], names: Map.new(), trades: [], promised: Set.new(), slots: Map.new(), next_id: 1, cell, side, open: false,
         starts: Vec.filled<u64>(side * side + 1, 0), items: [], homes: [],
     }
 }
@@ -171,7 +173,7 @@ pub fn World.reindex(mut w: World) {
             w.entities[i].x = x
             w.entities[i].y = y
         }
-        w.trails[i].spots[w.tick.to_u64() % TRAIL] = Spot { x, y }
+        w.trails[i].spots[w.tick.to_u64() % TRAIL] = Spot { x: w.entities[i].x, y: w.entities[i].y }
         let c = (y / w.cell).to_u64() * w.side + (x / w.cell).to_u64()
         w.homes.push(c)
         w.starts[c + 1] += 1
@@ -222,3 +224,7 @@ pub fn World.near(w: World, x: i32, y: i32, radius: i32, mut out: Vec<Near>) {
 
 /// Say this at once whenever something passes between two players, so that both are stored together.
 pub fn World.traded(mut w: World, a: u32, b: u32) { w.trades.push((a, b)) }
+
+/// Whether `character` has agreed to a trade across the border that isn't settled yet. Until it is, a game must
+/// not let them spend what they promised. It takes a moment.
+pub fn World.is_promised(w: World, character: u64) -> bool { w.promised.contains(character) }

@@ -369,7 +369,6 @@ canvas.addEventListener("pointerdown", (e) => {
     .filter((p) => p.kind === PLAYER && p.id !== session.entity && far(p) < 1500)
     .sort((a, b) => far(a) - far(b))[0];
   if (!hit) return;
-  if (abroad(hit)) return toast(`${nameOf(hit.id)} is on the other server. Cross the light to trade`);
   if (Math.hypot(hit.x - eye.x, hit.y - eye.y) > ARMS_LENGTH * 1000) return toast(`Walk up to ${nameOf(hit.id)} to trade`);
   send(encodeAsk(hit.id));
   toast(`You asked ${nameOf(hit.id)} to trade`);
@@ -515,9 +514,6 @@ function grain(x, y, salt) {
 
 /** How far east of the first field this one starts. Fields overlap, so that the way across is seamless. */
 const shift = () => fields > 1 ? (field - 1) * (side - OVERLAP) : 0;
-
-/** Whether `e` stands on another server's side of the light. */
-const abroad = (e) => (field < fields && e.x > (side - 1) * 1000) || (field > 1 && e.x < 1000);
 
 /** The border between two servers: a band of light. */
 function drawBorders(x0, now) {

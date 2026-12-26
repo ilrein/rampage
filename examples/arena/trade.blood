@@ -1,0 +1,339 @@
+/// Trading gold with someone close by, also across the border between two servers.
+///
+/// One server runs each trade: of the two players' servers, the one further west. The other passes on what
+/// its player says, and shows them what comes back.
+namespace arena
+
+/// How close two players must stand to trade.
+priv const ARMS_LENGTH: i32 = 5_000
+/// Ticks between two asks of one player, so nobody can bury others in them.
+priv const ASK_EVERY: u32 = 20
+
+/// Trading, in lane 0. Whole numbers are little-endian, players are named by entity id, and a message
+/// starts with one of these bytes. From the player:
+/// - 1, other u32: ask someone close by for a trade. Works once a second.
+/// - 2, other u32: accept what they asked.
+/// - 3, gold u64: put this much on the table, instead of what was there.
+/// - 4, revision u64: agree to the table with this revision.
+/// - 5: stop trading, or take back what you asked.
+priv const ASK: u8 = 1
+priv const ACCEPT: u8 = 2
+priv const OFFER: u8 = 3
+priv const CONFIRM: u8 = 4
+priv const CANCEL: u8 = 5
+/// To the player:
+/// - 1, other u32: they ask you for a trade.
+/// - 2, other u32, revision u64, your gold u64, their gold u64, you agreed u8, they agreed u8: the table.
+/// - 3, other u32: the trade is done and stored for good. Zero if they have left since.
+/// - 4, other u32: the trade is off.
+/// - 5, gold u64: what you own now.
+/// - 6, field u32, fields u32: which of the fields in the row this is, the westernmost being 1.
+priv const ASKED: u8 = 1
+priv const TABLE: u8 = 2
+priv const DONE: u8 = 3
+priv const OFF: u8 = 4
+priv const PURSE: u8 = 5
+pub const WHERE: u8 = 6
+
+/// Something to tell player `to` about `about`, who may stand on another server.
+pub struct News {
+    to: u64,
+    about: u64,
+    /// The entity of `about`, if it was here when this happened.
+    entity: u32,
+    what: u8,
+    rest: Vec<u8>,
+}
+
+/// Where one of our players trades. It isn't `open` while they have only asked.
+@derive(Copy)
+pub struct Away { zone: u32, open: bool }
+
+/// Something a player wants. `other` and `number` are 0 where they mean nothing.
+@derive(Copy)
+priv struct Order { who: u64, what: u8, other: u64, number: u64 }
+
+/// The entity of `character` if they play here, or 0.
+pub fn Arena.entity_of(g: Arena, character: u64) -> u32 {
+    if g.players.lookup(character) is .Some(p) { p.entity } else { 0 }
+}
+
+priv fn Arena.my_zone(g: Arena) -> u32 { if g.row.len() == 0 { 0 } else { g.row[0].zone.id } }
+
+/// Tells `to` about `about`, wherever they are.
+priv fn Arena.inform(mut g: Arena, mut w: rampage.World, to: u64, what: u8, about: u64, rest: [u8]) {
+    let entity = g.entity_of(about)
+    let here = g.entity_of(to)
+    if here != 0 && entity != 0 { tell_about(mut w, here, what, entity, rest) } else {
+        g.news.push(News { to, about, entity, what, rest: rest.to_vec() })
+    }
+}
+
+priv fn tell_about(mut w: rampage.World, to: u32, what: u8, about: u32, rest: [u8]) {
+    let m: Vec<u8> = [what]
+    m.push_u32_le(about)
+    m.push_bytes(rest)
+    w.tell(to, rampage.LANE_EVENTS, m)
+}
+
+/// Sends off what had to wait until we could look across the border.
+pub fn Arena.deliver(mut g: Arena, mut w: rampage.World, mut b: rampage.Beyond) {
+    for n in std.mem.take(mut g.news) {
+        let here = g.entity_of(n.to)
+        if here != 0 {
+            let about = if n.entity != 0 { n.entity } else { b.id_of(n.about) ?? 0 }
+            // Nobody can answer someone they don't see.
+            if about != 0 || n.what != ASKED { tell_about(mut w, here, n.what, about, n.rest) }
+        } else if g.far.lookup(n.to) is .Some(zone) {
+            let m: Vec<u8> = [NEWS]
+            m.push_u64_le(n.to)
+            m.push_u64_le(n.about)
+            m.push(n.what)
+            m.push_bytes(n.rest)
+            g.letters.push((zone, move m))
+        }
+    }
+    // If the line is down, `parted` has told or will tell us, and calls the trades off.
+    for (zone, m) in std.mem.take(mut g.letters) { let _ = b.tell(zone, rampage.LANE_EVENTS, m) }
+}
+
+pub fn Arena.tell_purse(g: Arena, mut w: rampage.World, character: u64) {
+    let m: Vec<u8> = [PURSE]
+    m.push_u64_le(g.gold_of(character))
+    w.tell(g.entity_of(character), rampage.LANE_EVENTS, m)
+}
+
+/// Shows everyone whose table changed what is on it.
+pub fn Arena.show_tables(mut g: Arena, mut w: rampage.World) {
+    for character in std.mem.take(mut g.changed).items_view() {
+        let .Some(t) = g.trades.find(character) else { continue }
+        let first = t.a.character == character
+        let other = if first { t.b.character } else { t.a.character }
+        let mine = if first { gold_in(t.a.offer) } else { gold_in(t.b.offer) }
+        let theirs = if first { gold_in(t.b.offer) } else { gold_in(t.a.offer) }
+        let i_agreed = if first { t.a.confirmed } else { t.b.confirmed }
+        let they_agreed = if first { t.b.confirmed } else { t.a.confirmed }
+        let m: Vec<u8> = []
+        m.push_u64_le(t.revision)
+        m.push_u64_le(mine)
+        m.push_u64_le(theirs)
+        m.push(if i_agreed { 1 } else { 0 })
+        m.push(if they_agreed { 1 } else { 0 })
+        g.inform(mut w, character, TABLE, other, m)
+    }
+}
+
+/// The gold in an offer. Nothing on the table yet is no gold.
+pub fn gold_in(offer: [u8]) -> u64 { if offer.len() == 8 { std.bytes.load_u64_le(offer, 0) } else { 0 } }
+
+/// Whoever has this id on our players' screens, here or across the border.
+priv fn on_screen(w: rampage.World, b: rampage.Beyond, id: u32) -> Option<rampage.Entity> {
+    if w.find(id) is .Some(at) { return .Some(w.entities[at]) }
+    if b.there.find(id) is .Some(at) { return .Some(b.there.entities[at]) }
+    .None
+}
+
+/// Whether `a` and `b` stand close enough to trade.
+priv fn Arena.are_close(g: Arena, w: rampage.World, b: rampage.Beyond, one: u64, two: u64) -> bool {
+    let first = g.entity_of(one)
+    let second = g.entity_of(two)
+    let .Some(p) = on_screen(w, b, if first != 0 { first } else { b.id_of(one) ?? 0 }) else { return false }
+    let .Some(q) = on_screen(w, b, if second != 0 { second } else { b.id_of(two) ?? 0 }) else { return false }
+    let dx = p.x.to_i64() - q.x.to_i64()
+    let dy = p.y.to_i64() - q.y.to_i64()
+    dx * dx + dy * dy <= ARMS_LENGTH.to_i64() * ARMS_LENGTH.to_i64()
+}
+
+priv fn Arena.trades_away(g: Arena, character: u64) -> bool {
+    if g.away.lookup(character) is .Some(a) { a.open } else { false }
+}
+
+/// Handles what one of our players said about trading. Whatever makes no sense is ignored.
+pub fn Arena.haggle(mut g: Arena, mut w: rampage.World, b: rampage.Beyond, from: u32, d: [u8]) {
+    let .Some(at) = w.find(from) else { return }
+    let who = w.entities[at].character
+    let .Some(p) = g.players.lookup(who) else { return }
+    // They haven't been told what they own yet, or are waiting for a trade to be stored.
+    if d.len() == 0 || p.entity == 0 || w.is_promised(who) { return }
+    let what = d[0]
+    let number = if d.len() == 9 { std.bytes.load_u64_le(d, 1) } else { 0 }
+    if (what == ASK || what == ACCEPT) && d.len() == 5 {
+        let id = std.bytes.load_u32_le(d, 1)
+        let .Some(e) = on_screen(w, b, id) else { return }
+        if e.character == 0 || e.character == who || g.trades_away(who) || !g.are_close(w, b, who, e.character) { return }
+        if what == ASK {
+            if p.asked is .Some(then) { if w.tick.wrapping_sub(then) < ASK_EVERY { return } }
+            g.players.insert(who, Player { asked: .Some(w.tick), ..p })
+        }
+        let order = Order { who, what, other: e.character, number: 0 }
+        if w.find(id) is .Some(_) { g.carry_out(mut w, b, order); return }
+        // Someone who is just on their way over has no server yet.
+        let .Some((zone, _)) = b.home_of(id) else { return }
+        if zone > g.my_zone() {
+            g.remember(e.character, zone)
+            g.carry_out(mut w, b, order)
+        } else {
+            if what == ASK { g.away.insert(who, Away { zone, open: false }) }
+            g.pass_on(zone, order)
+        }
+    } else if ((what == OFFER || what == CONFIRM) && d.len() == 9) || (what == CANCEL && d.len() == 1) {
+        if what == OFFER && number > p.gold { return }
+        let order = Order { who, what, other: 0, number }
+        let elsewhere = g.away.lookup(who)
+        if elsewhere is .Some(a) { if a.open || what == CANCEL { g.pass_on(a.zone, order) } }
+        if !g.trades_away(who) { g.carry_out(mut w, b, order) }
+    }
+}
+
+/// Hands an order to the server that runs the trade.
+priv fn Arena.pass_on(mut g: Arena, zone: u32, o: Order) {
+    let m: Vec<u8> = [ORDER]
+    m.push_u64_le(o.who)
+    m.push(o.what)
+    m.push_u64_le(o.other)
+    m.push_u64_le(o.number)
+    g.letters.push((zone, move m))
+}
+
+priv fn Arena.remember(mut g: Arena, character: u64, zone: u32) {
+    if g.far.len() > 1000 {
+        let old: Vec<u64> = []
+        g.far.for_each { c, _ => if g.trades.find(c) is .None { old.push(c) } }
+        for c in old { let _ = g.far.remove(c) }
+    }
+    g.far.insert(character, zone)
+}
+
+/// Carries out an order for a trade that we run.
+priv fn Arena.carry_out(mut g: Arena, mut w: rampage.World, b: rampage.Beyond, o: Order) {
+    match o.what {
+        ASK => if !g.trades_away(o.other) && g.trades.ask(o.who, o.other) { g.inform(mut w, o.other, ASKED, o.who, []) }
+        ACCEPT => if !g.trades_away(o.other) && g.trades.accept(o.who, o.other) is .Some(_) { g.table_changed(o.who, o.other) }
+        OFFER => {
+            let d: Vec<u8> = []
+            d.push_u64_le(o.number)
+            if g.trades.offer(o.who, d) is .None { return }
+            if g.trades.partner(o.who) is .Some(other) { g.table_changed(o.who, other) }
+        }
+        CONFIRM => {
+            let .Some(other) = g.trades.partner(o.who) else { return }
+            // Walking away is a way to say no.
+            if !g.are_close(w, b, o.who, other) { g.call_off(mut w, o.who); return }
+            match g.trades.confirm(o.who, o.number) {
+                .Outdated => {}
+                .Waiting => g.table_changed(o.who, other)
+                .Agreed => {
+                    g.table_changed(o.who, other)
+                    g.swap(mut w, o.who)
+                }
+            }
+        }
+        CANCEL => g.call_off(mut w, o.who)
+        _ => {}
+    }
+}
+
+priv fn Arena.table_changed(mut g: Arena, a: u64, b: u64) {
+    let _ = g.changed.insert(a)
+    let _ = g.changed.insert(b)
+}
+
+priv fn Arena.call_off(mut g: Arena, mut w: rampage.World, character: u64) {
+    let .Some(other) = g.trades.cancel(character) else { return }
+    g.inform(mut w, character, OFF, other, [])
+    g.inform(mut w, other, OFF, character, [])
+}
+
+/// Moves the gold of the agreed trade that `character` is in. Nobody can spend gold in the middle of a
+/// trade, and an offer is never more than its owner has, so both can pay.
+priv fn Arena.swap(mut g: Arena, mut w: rampage.World, character: u64) {
+    let .Some(t) = g.trades.find(character) else { return }
+    let a = t.a.character
+    let b = t.b.character
+    let from_a = t.a.offer.clone()
+    let from_b = t.b.offer.clone()
+    let p = g.entity_of(a)
+    let q = g.entity_of(b)
+    if p != 0 && q != 0 {
+        if g.gold_of(a) < gold_in(from_a) || g.gold_of(b) < gold_in(from_b) { g.trade_off(mut w, a, b); g.trade_off(mut w, b, a); return }
+        g.dealt(mut w, a, from_a, from_b)
+        g.dealt(mut w, b, from_b, from_a)
+        // From here on, neither is saved without the other.
+        w.traded(p, q)
+    } else if p != 0 {
+        g.deals.push(Deal { here: a, gives: move from_a, there: b, gets: move from_b })
+    } else if q != 0 {
+        g.deals.push(Deal { here: b, gives: move from_b, there: a, gets: move from_a })
+    }
+}
+
+/// What `a` and `b` agreed on is stored. If one of them left meanwhile, the trade is gone already.
+pub fn Arena.trade_done(mut g: Arena, mut w: rampage.World, a: u64, b: u64) {
+    if g.trades.partner(a) == .Some(b) { let _ = g.trades.finish(a) }
+    for (one, other) in [(a, b), (b, a)] {
+        // Someone on another server hears it there.
+        if g.entity_of(one) == 0 { continue }
+        let _ = g.away.remove(one)
+        g.inform(mut w, one, DONE, other, [])
+        g.tell_purse(mut w, one)
+    }
+}
+
+/// `character` and `other` had agreed, and it came to nothing.
+pub fn Arena.trade_off(mut g: Arena, mut w: rampage.World, character: u64, other: u64) {
+    if g.trades.partner(character) == .Some(other) { let _ = g.trades.finish(character) }
+    let _ = g.away.remove(character)
+    g.inform(mut w, character, OFF, other, [])
+}
+
+/// `character` is leaving this server.
+pub fn Arena.leave_trade(mut g: Arena, mut w: rampage.World, character: u64) {
+    if g.trades.cancel(character) is .Some(other) { g.inform(mut w, other, OFF, character, []) }
+    // If they had agreed, the gold has changed hands, and `traded` still tells the other.
+    let _ = g.trades.finish(character)
+    if g.away.remove(character) is .Some(a) { g.pass_on(a.zone, Order { who: character, what: CANCEL, other: 0, number: 0 }) }
+}
+
+/// The line to server `zone` broke: calls off every trade with someone there. What was agreed already is
+/// settled with the database's help, and ends with `traded` or `no_deal`.
+pub fn Arena.part_trades(mut g: Arena, mut w: rampage.World, zone: u32) {
+    for (who, there) in g.far.entries() { if there == zone { g.call_off(mut w, who); let _ = g.far.remove(who) } }
+    for (who, a) in g.away.entries() {
+        if a.zone != zone || w.is_promised(who) { continue }
+        let _ = g.away.remove(who)
+        if a.open { g.inform(mut w, who, OFF, 0, []) }
+    }
+}
+
+/// An order that server `from` passed on from one of its players: `d` is what `pass_on` wrote.
+pub fn Arena.hear_order(mut g: Arena, mut w: rampage.World, b: rampage.Beyond, from: u32, d: [u8]) {
+    if d.len() != 26 { return }
+    let o = Order { who: std.bytes.load_u64_le(d, 1), what: d[9], other: std.bytes.load_u64_le(d, 10), number: std.bytes.load_u64_le(d, 18) }
+    // They may be on this side by now, and speak for themselves. All they can still do from there is stop.
+    if g.entity_of(o.who) != 0 && o.what != CANCEL { return }
+    if g.entity_of(o.who) == 0 { g.remember(o.who, from) }
+    if (o.what == ASK || o.what == ACCEPT) && !g.are_close(w, b, o.who, o.other) { return }
+    g.carry_out(mut w, b, o)
+}
+
+/// News for one of our players about a trade that server `from` runs: `d` is what `deliver` wrote.
+pub fn Arena.hear_news(mut g: Arena, mut w: rampage.World, from: u32, d: [u8]) {
+    if d.len() < 18 { return }
+    let to = std.bytes.load_u64_le(d, 1)
+    let what = d[17]
+    if what == TABLE {
+        // They left, or are trading with someone else.
+        let elsewhere = if g.away.lookup(to) is .Some(a) { a.open && a.zone != from } else { false }
+        if g.entity_of(to) == 0 || g.trades.find(to) is .Some(_) || elsewhere {
+            g.pass_on(from, Order { who: to, what: CANCEL, other: 0, number: 0 })
+            return
+        }
+        g.away.insert(to, Away { zone: from, open: true })
+    } else if what == OFF {
+        // Not the trade they are in now.
+        let .Some(a) = g.away.lookup(to) else { return }
+        if a.zone != from || w.is_promised(to) { return }
+        let _ = g.away.remove(to)
+    }
+    if g.entity_of(to) != 0 { g.inform(mut w, to, what, std.bytes.load_u64_le(d, 9), d[18..]) }
+}

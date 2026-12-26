@@ -33,6 +33,22 @@ pub trait Game {
     fn traded(mut g: Self, mut w: World, a: u64, b: u64) {}
     /// `character` has left this world, and their entity is gone. Call off what they had open, such as a trade.
     fn left(mut g: Self, mut w: World, character: u64) {}
+
+    // The rest is for a world split over several servers.
+
+    /// Runs after each `tick`: what our players do to whoever stands across the border. `b.there` shows them;
+    /// `b.tell` asks their server, and `b.deal` trades with them.
+    fn across(mut g: Self, mut w: World, mut b: Beyond) {}
+    /// What `across` told us on server `from`. It is one of ours, so you can believe it, but what it saw is a moment old.
+    fn heard(mut g: Self, mut w: World, mut b: Beyond, from: u32, bytes: [u8]) {}
+    /// We lost touch with server `zone`. What we told it lately may not have arrived.
+    fn parted(mut g: Self, mut w: World, zone: u32) {}
+    /// What `save` would answer for `e` if they gave `gives` and got `gets`, or `None` if they can't.
+    fn after_deal(g: Self, e: Entity, gives: [u8], gets: [u8]) -> Option<Vec<u8>> { .None }
+    /// `character` has given `gives` and got `gets`. Don't tell them yet: `traded` follows once it is stored.
+    fn dealt(mut g: Self, mut w: World, character: u64, gives: [u8], gets: [u8]) {}
+    /// The deal of `character`, who plays here, with `other` is off, and changed nothing.
+    fn no_deal(mut g: Self, mut w: World, character: u64, other: u64) {}
 }
 
 /// Another server: where it listens, and its number, which its tickets carry. It must share our key.
@@ -394,7 +410,8 @@ priv fn Server.end<G: Game>(mut s: Server<G>, fd: std.os.Fd, i: u64, why: Goodby
     s.sessions[i].post(fd, s.msg, mut s.tx)
     if s.world.find(s.sessions[i].entity) is .Some(at) {
         let e = s.world.entities[at]
-        s.books.leave(s.sessions[i].character, s.game.save(e))
+        s.leave_a_deal(e)
+        s.books.leave(e.character, s.game.save(e))
     }
     let _ = s.take_session(i)
 }
@@ -416,9 +433,11 @@ priv fn Server.take_session<G: Game>(mut s: Server<G>, i: u64) -> Option<Session
 /// Hands the player who controls `entity` to the server at `to`. They leave this world now. Once `data`
 /// is stored as their character, they are told where to go, so they never arrive before their belongings.
 /// First they get every message they were still owed.
-/// Answers `false` if no player controls `entity`.
+/// Answers `false` if no player controls `entity`, or if they are in the middle of a trade across the border:
+/// try again on the next tick.
 pub fn Server.redirect<G: Game>(mut s: Server<G>, entity: u32, to: Place, move data: Vec<u8>) -> bool {
     let .Some(i) = s.by_entity.lookup(entity) else { return false }
+    if s.world.is_promised(s.sessions[i].character) { return false }
     // What the game has told them since the last tick still goes with them.
     for m in s.world.mail { if m.to == entity { let _ = s.sessions[i].mail.queue(m.lane, m.bytes) } }
     let e = s.world.entities[s.world.find(entity) ?? return false]
@@ -497,6 +516,7 @@ pub fn Server.loaded<G: Game>(mut s: Server<G>, fd: std.os.Fd, character: u64, v
 
 /// The database stored the save with this ticket. Whoever's claim that was enters the world.
 pub fn Server.saved<G: Game>(mut s: Server<G>, fd: std.os.Fd, ticket: u64) needs { std.sys.Net } {
+    if s.loan_settled(ticket, false) { return }
     let stored = s.books.saved(ticket)
     for pair in stored.trades { s.game.traded(mut s.world, pair.0, pair.1) }
     s.note_trades()
@@ -535,6 +555,7 @@ pub fn Server.load_failed<G>(mut s: Server<G>, fd: std.os.Fd, character: u64) ne
 
 /// The database refused the save with this ticket: another server owns one of its characters now.
 pub fn Server.stale<G: Game>(mut s: Server<G>, fd: std.os.Fd, ticket: u64) needs { std.sys.Net } {
+    if s.loan_settled(ticket, true) { return }
     for character in s.books.stale(ticket) {
         s.departing.retain { d => d.session.character != character }
         if s.waiting_for(character) is .Some(w) {
@@ -576,8 +597,10 @@ pub fn Server.tick<G: Game>(mut s: Server<G>, fd: std.os.Fd, now_ns: u64) needs 
     }
     s.game.tick(mut s.world)
     s.note_trades()
+    s.reach_across()
+    s.note_trades()
     s.world.reindex()
-    s.beyond.refresh(now_ns)
+    s.beyond.refresh(now_ns, s.world.tick)
     for m in std.mem.take(mut s.world.mail) {
         let .Some(p) = s.by_entity.lookup(m.to) else { continue }
         // A player who lets this much pile up can't be kept up to date.
@@ -642,6 +665,7 @@ pub fn Server.shut_down<G: Game>(mut s: Server<G>, fd: std.os.Fd) needs { std.sy
         }
         s.refuse(fd, move session, .TryAgainLater)
     }
+    s.call_in_loans()
     while s.sessions.len() > 0 { s.end(fd, s.sessions.len() - 1, .TryAgainLater) }
 }
 

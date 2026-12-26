@@ -1,0 +1,143 @@
+/// The line between two servers that share a border. What they tell each other on it arrives, in order, or
+/// both learn that the line broke. It shares a socket with the pictures of `beyond.blood`.
+///
+/// Each side names itself with a number that is new whenever it starts afresh. A packet carries both sides'
+/// numbers, so nothing from before a restart is ever taken for something new.
+namespace rampage
+
+pub const LINK_TAG: u8 = 76
+/// The tag, both servers, and both sides' numbers.
+priv const LINK_HEAD: u64 = 25
+/// Say something this often, so that silence means trouble.
+priv const LINK_BEAT_NS: u64 = 200_000_000
+priv const LINK_SILENCE_NS: u64 = 5_000_000_000
+priv const LINK_PACKETS: u32 = 20
+/// The first byte of a message: the game's own, or part of a paper, of which the last part closes it. Papers use
+/// `LANE_EVENTS` too, so what the game said before a trade is there before the trade is.
+priv const GAME: u8 = 0
+priv const PART: u8 = 1
+priv const LAST_PART: u8 = 2
+priv const PART_SIZE: u64 = 900
+/// The longest paper that surely fits in a lane that isn't clogged.
+pub const MAX_PAPER: u64 = 16_000
+
+/// Something server `zone` said: a paper about a trade, or a message for the game.
+pub struct Heard { priv zone: u32, priv paper: bool, priv bytes: Vec<u8> }
+
+pub struct Neighbour {
+    priv zone: u32,
+    priv mine: u64,
+    /// 0 until we heard from them.
+    priv theirs: u64,
+    /// They know our number and we know theirs.
+    priv up: bool = false,
+    priv mail: Reliable,
+    priv heard_ns: u64 = 0,
+    priv spoke_ns: u64 = 0,
+    /// The parts of a paper that isn't complete.
+    priv paper: Vec<u8> = [],
+}
+
+priv fn Neighbour.renew(mut l: Neighbour, mine: u64, theirs: u64) {
+    l.mine = mine
+    l.theirs = theirs
+    l.up = false
+    // The same at both ends, and different each time.
+    l.mail = Reliable.new(((mine ^ theirs).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32).to_u32())
+    l.paper.clear()
+}
+
+priv fn Beyond.link_to(b: Beyond, zone: u32) -> Option<u64> { b.links.find_index { l => l.zone == zone } }
+
+/// Starts link `at` over. What was on its way is lost, and the game and the trades hear of it.
+priv fn Beyond.hang_up(mut b: Beyond, at: u64, mine: u64, theirs: u64) {
+    if b.links[at].up { b.lost.push(b.links[at].zone) }
+    b.links[at].renew(mine, theirs)
+}
+
+/// Whether what we `tell` server `zone` will get there.
+pub fn Beyond.is_linked(b: Beyond, zone: u32) -> bool {
+    if b.link_to(zone) is .Some(at) { b.links[at].up } else { false }
+}
+
+/// Tells the game on server `zone` something; it gets it in `Game.heard`. Messages keep their order within a
+/// lane. Answers `false` if there is no line right now, or the lane is full. On `LANE_EVENTS`, a full lane breaks
+/// the line instead, so there `true` means that it arrives unless `Game.parted` says otherwise.
+pub fn Beyond.tell(mut b: Beyond, zone: u32, lane: u64, bytes: [u8]) -> bool requires lane < LANES && bytes.len() < MAX_MESSAGE {
+    let .Some(at) = b.link_to(zone) else { return false }
+    if !b.links[at].up { return false }
+    let m = Vec.with_capacity<u8>(bytes.len() + 1)
+    m.push(GAME)
+    m.push_bytes(bytes)
+    if b.links[at].mail.queue(lane, m) is .Yes { return true }
+    if lane == LANE_EVENTS { b.hang_up(at, b.links[at].mine + 1, 0) }
+    false
+}
+
+/// Sends a paper about a trade, whole or not at all.
+pub fn Beyond.send_paper(mut b: Beyond, zone: u32, paper: [u8]) -> bool {
+    let .Some(at) = b.link_to(zone) else { return false }
+    if !b.links[at].up { return false }
+    let from: u64 = 0
+    while from < paper.len() {
+        let to = std.num.min(from + PART_SIZE, paper.len())
+        let part: Vec<u8> = [if to == paper.len() { LAST_PART } else { PART }]
+        part.push_bytes(paper[from..to])
+        if !(b.links[at].mail.queue(LANE_EVENTS, part) is .Yes) {
+            b.hang_up(at, b.links[at].mine + 1, 0)
+            return false
+        }
+        from = to
+    }
+    true
+}
+
+/// Sends server `zone` what is waiting for it. `stamp` is the wall clock.
+pub fn Server.keep_in_touch<G>(mut s: Server<G>, fd: std.os.Fd, to: std.sys.SocketAddr, zone: u32, stamp: u64) needs { std.sys.Net } {
+    let now = s.now_ns
+    if s.beyond.link_to(zone) is .None {
+        s.beyond.links.push(Neighbour { zone, mine: stamp, theirs: 0, mail: Reliable.new(0), heard_ns: now })
+    }
+    let at = s.beyond.link_to(zone) ?? return
+    if now > s.beyond.links[at].heard_ns + LINK_SILENCE_NS {
+        s.beyond.hang_up(at, std.num.max(stamp, s.beyond.links[at].mine + 1), 0)
+        s.beyond.links[at].heard_ns = now
+    }
+    for _ in 0..LINK_PACKETS {
+        s.msg.clear()
+        s.msg.push_byte(LINK_TAG)
+        s.msg.push_u32_le(s.number)
+        s.msg.push_u32_le(zone)
+        s.msg.push_u64_le(s.beyond.links[at].mine)
+        s.msg.push_u64_le(s.beyond.links[at].theirs)
+        let said = if s.beyond.links[at].up { s.beyond.links[at].mail.write(now, FULL_PACKET, mut s.msg) } else { 0 }
+        if said == 0 && now < s.beyond.links[at].spoke_ns + LINK_BEAT_NS { return }
+        s.beyond.links[at].spoke_ns = now
+        s.post_picture(fd, to)
+        if said == 0 { return }
+    }
+}
+
+/// Takes in a packet of a link to `me`. Answers whether it was genuine and for us.
+pub fn Beyond.hear_link(mut b: Beyond, me: u32, d: [u8], now_ns: u64) -> bool {
+    if d.len() < LINK_HEAD + 8 { return false }
+    let end = d.len() - 8
+    if std.bytes.load_u64_le(d, end) != b.key.hash24(d[..end]) || std.bytes.load_u32_le(d, 5) != me { return false }
+    let .Some(at) = b.link_to(std.bytes.load_u32_le(d, 1)) else { return false }
+    let theirs = std.bytes.load_u64_le(d, 9)
+    if theirs < b.links[at].theirs { return false }
+    if theirs > b.links[at].theirs { b.hang_up(at, b.links[at].mine, theirs) }
+    b.links[at].heard_ns = now_ns
+    // They haven't heard our number yet, so whatever else is in here was for someone before us.
+    if std.bytes.load_u64_le(d, 17) != b.links[at].mine { return true }
+    b.links[at].up = true
+    if end > LINK_HEAD && !b.links[at].mail.read(now_ns, d[..end], LINK_HEAD) { return false }
+    let zone = b.links[at].zone
+    while b.links[at].mail.next() is .Some(m) {
+        if m.body.len() == 0 { continue }
+        if m.body[0] == GAME { b.heard.push(Heard { zone, paper: false, bytes: m.body[1..].to_vec() }); continue }
+        b.links[at].paper.push_bytes(m.body[1..])
+        if m.body[0] == LAST_PART { b.heard.push(Heard { zone, paper: true, bytes: std.mem.take(mut b.links[at].paper) }) }
+    }
+    true
+}

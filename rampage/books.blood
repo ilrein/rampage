@@ -7,6 +7,11 @@
 /// Whatever passes from one character to another goes through `trade`. It ties the two together:
 /// until that is stored, neither is saved without the other, so no crash can keep the thing in both
 /// records or in none. Someone who trades on at once joins the same knot. Nobody has to wait.
+///
+/// A trade between characters of two zones is stored by one of them. The other zone lends it the right to
+/// write its character's next version (`lend`), and stores nothing about that character meanwhile. If the
+/// answer never comes, `seize` writes that version itself. The database lets only one of the two
+/// succeed, and that settles whether the trade happened.
 namespace rampage
 
 /// What to store for one character. `version` must be exactly one more than the stored one.
@@ -40,9 +45,17 @@ priv struct Book {
     /// Who shares a trade with this character that is in `next` and in no save yet. They have this
     /// character in their `ties` too, and a `next` of their own.
     ties: Vec<u64> = [],
+    /// While lent: what to save instead of `next` if the trade turns out to be stored.
+    if_done: Option<Vec<u8>> = .None,
+    /// Records of other zones that must go into the same save as `next`.
+    foreign: Vec<Foreign> = [],
     /// Someone wants to log in as soon as this character is stored.
     wanted: bool = false,
 }
+
+/// What another zone lent us for trade `deal`.
+@derive(Eq, Show)
+priv struct Foreign { deal: u64, record: Record }
 
 /// What one stored save means.
 @derive(Eq, Show)
@@ -54,6 +67,7 @@ pub struct Stored {
 
 priv struct Batch {
     records: Vec<Record>,
+    foreign: Vec<Foreign> = [],
     trades: Vec<(u64, u64)>,
     /// When a save that failed is tried again; 0 when nothing waits.
     retry_ns: u64 = 0,
@@ -62,6 +76,8 @@ priv struct Batch {
 pub struct Books {
     /// Take these out and carry them out in order.
     work: Vec<Work>,
+    /// The trades with other zones that are settled now, and whether they were stored. Take these out too.
+    verdicts: Vec<(u64, bool)>,
     priv pages: Map<u64, Book>,
     /// The saves under way, by ticket.
     priv batches: Map<u64, Batch>,
@@ -70,7 +86,7 @@ pub struct Books {
 
 priv const RETRY_SAVE_NS: u64 = 1_000_000_000
 
-pub fn Books.new() -> Books { Books { work: [], pages: Map.new(), batches: Map.new(), last_ticket: 0 } }
+pub fn Books.new() -> Books { Books { work: [], verdicts: [], pages: Map.new(), batches: Map.new(), last_ticket: 0 } }
 
 /// Whether everything is stored and nobody is online.
 pub fn Books.is_settled(b: Books) -> bool {
@@ -197,18 +213,27 @@ priv fn Books.start(mut b: Books, character: u64) {
     let ticket = b.last_ticket
     let records: Vec<Record> = []
     let trades: Vec<(u64, u64)> = []
+    let foreign: Vec<Foreign> = []
     for c in group {
         b.edit(c) { mut q =>
             for other in q.ties { if c < other { trades.push((c, other)) } }
             q.ties.clear()
+            for f in std.mem.take(mut q.foreign) { foreign.push(f.clone()) }
             q.saving = ticket
             if std.mem.replace(mut q.next, .None) is .Some(data) {
                 records.push(Record { character: c, version: q.version + 1, data: data.clone() })
             }
         }
     }
-    b.work.push(.Save { ticket, records: records.clone() })
-    b.batches.insert(ticket, Batch { records: move records, trades: move trades })
+    b.batches.insert(ticket, Batch { records: move records, foreign: move foreign, trades: move trades })
+    b.submit(ticket)
+}
+
+priv fn Books.submit(mut b: Books, ticket: u64) {
+    let .Some(s) = b.batches.get_view(ticket) else { return }
+    let records = s.records.clone()
+    for f in s.foreign { records.push(f.record.clone()) }
+    b.work.push(.Save { ticket, records: move records })
 }
 
 /// The database stored the save with this ticket.
@@ -220,6 +245,7 @@ pub fn Books.saved(mut b: Books, ticket: u64) -> Stored {
             p.saving = 0
         }
     }
+    for f in done.foreign { b.verdicts.push((f.deal, true)) }
     for r in done.records {
         b.start(r.character)
         b.close(r.character)
@@ -250,12 +276,16 @@ pub fn Books.save_failed(mut b: Books, ticket: u64, now_ns: u64) {
 /// again, and have what the database has.
 pub fn Books.stale(mut b: Books, ticket: u64) -> Vec<u64> {
     let .Some(refused) = b.batches.remove(ticket) else { return [] }
+    for f in refused.foreign { b.verdicts.push((f.deal, false)) }
     let gone: Vec<u64> = []
     for r in refused.records {
         for c in b.knot(r.character) { if !gone.contains(c) { gone.push(c) } }
     }
+    let unsaved: Vec<Foreign> = []
     for c in gone {
         b.edit(c) { mut p =>
+            for f in std.mem.take(mut p.foreign) { unsaved.push(f.clone()) }
+            p.if_done = .None
             if p.saving == ticket { p.saving = 0 }
             p.next = .None
             p.ties.clear()
@@ -264,6 +294,7 @@ pub fn Books.stale(mut b: Books, ticket: u64) -> Vec<u64> {
         }
         b.close(c)
     }
+    for f in unsaved { b.verdicts.push((f.deal, false)) }
     gone
 }
 
@@ -277,6 +308,68 @@ pub fn Books.tick(mut b: Books, now_ns: u64) {
     for ticket in due {
         let .Some(i) = b.batches.index_of_opt(ticket) else { continue }
         b.batches.with_value_mut(i) { mut s => s.retry_ns = 0 }
-        if b.batches.get_view(ticket) is .Some(s) { b.work.push(.Save { ticket, records: s.records.clone() }) }
+        b.submit(ticket)
     }
+}
+
+/// Lets another zone write the next version of `character`, as its half of a trade. Answers a ticket and that
+/// version, or `None` while something of theirs still has to be stored: ask again later. Nothing more is saved
+/// about them until `returned`.
+pub fn Books.lend(mut b: Books, character: u64) -> Option<(u64, u64)> {
+    let .Some(p) = b.pages.get_view(character) else { return .None }
+    if p.page != .Online || p.saving != 0 || p.next is .Some(_) || p.ties.len() > 0 { return .None }
+    let version = p.version + 1
+    b.last_ticket += 1
+    let ticket = b.last_ticket
+    b.edit(character) { mut p => p.saving = ticket }
+    .Some((ticket, version))
+}
+
+/// `character` left while lent. What `leave` got is right if the trade is off, and `data` if it is stored.
+pub fn Books.leave_if_done(mut b: Books, character: u64, move data: Vec<u8>) {
+    let slot: Option<Vec<u8>> = .Some(move data)
+    b.edit(character) { mut p => p.if_done = std.mem.replace(mut slot, .None) }
+}
+
+/// The zone that `character` was lent to doesn't answer, so write the lent `version` ourselves. If that is
+/// `saved`, the trade can no longer happen. If it is refused as stale, it has.
+pub fn Books.seize(mut b: Books, character: u64, ticket: u64, version: u64, move data: Vec<u8>) {
+    b.batches.insert(ticket, Batch { records: [Record { character, version, data: move data }], trades: [] })
+    b.submit(ticket)
+}
+
+/// What became of a lent record.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// The trade is stored, and the lent version with it.
+    Done,
+    /// The trade is off, and nobody wrote the lent version.
+    Off,
+    /// The trade is off, because `seize` wrote the lent version first.
+    Seized,
+}
+
+/// It is known how the trade that `character` was lent for ended. Saving goes on.
+pub fn Books.returned(mut b: Books, character: u64, ticket: u64, how: Outcome) {
+    let _ = b.batches.remove(ticket)
+    b.edit(character) { mut p =>
+        if p.saving != ticket { return }
+        p.saving = 0
+        if how != .Off { p.version += 1 }
+        let instead = std.mem.replace(mut p.if_done, .None)
+        if how == .Done && instead is .Some(_) { p.next = move instead }
+    }
+    b.start(character)
+    b.close(character)
+}
+
+/// `a`, who plays here, traded with a character of another zone, which lent us `theirs`. `data` is what `a`
+/// has now that they did. Both are stored together, and `verdicts` tells what became of it.
+pub fn Books.trade_abroad(mut b: Books, a: u64, move data: Vec<u8>, deal: u64, move theirs: Record) -> bool {
+    if !b.is_online(a) { return false }
+    b.set_next(a, move data)
+    let slot: Option<Record> = .Some(move theirs)
+    b.edit(a) { mut p => if std.mem.replace(mut slot, .None) is .Some(record) { p.foreign.push(Foreign { deal, record }) } }
+    b.start(a)
+    true
 }

@@ -1,6 +1,7 @@
 /// What stands just across the border, on another server. Neighbours tell each other every tick who is near
-/// the side they share, and each shows that to its own players. It is only a picture: the game's rules
-/// never see it, so nobody can hurt, rob or copy what another server owns.
+/// the side they share, and each shows that to its own players. It is only a picture: a game can look at it in
+/// `Game.across`, but changing it changes nothing. What should happen over there, it asks for with `Beyond.tell`,
+/// and the server that owns it decides.
 ///
 /// Pictures may get lost, because the next one follows at once.
 namespace rampage
@@ -38,6 +39,17 @@ pub struct Beyond {
     priv by_character: Map<u64, u32>,
     /// The newest picture from each server, by that server's clock.
     priv stamps: Map<u32, u64>,
+    /// What to add to our positions to get those of a neighbour.
+    priv shifts: Map<u32, (i32, i32)>,
+    priv links: Vec<Neighbour>,
+    /// What they told us since the last tick.
+    priv heard: Vec<Heard>,
+    /// The servers we lost touch with since the last tick.
+    priv lost: Vec<u32>,
+    priv wishes: Vec<Wish>,
+    priv deals: Vec<Deal>,
+    priv loans: Vec<Loan>,
+    priv last_deal: u64,
 }
 
 /// The servers of one world share `key`, the one for tickets. Pictures are signed with one made from it.
@@ -50,7 +62,8 @@ pub fn Beyond.new(key: [u8; 32], size: i32, cell: i32) -> Beyond {
     for i in 0..16u64 { own[i] = hash[i] }
     Beyond {
         there: World.unbounded(size, cell), key: std.crypto.SipKey.from_bytes(own), ghosts: Map.new(), by_origin: Map.new(),
-        by_character: Map.new(), stamps: Map.new(),
+        by_character: Map.new(), stamps: Map.new(), shifts: Map.new(), links: [], heard: [], lost: [], wishes: [],
+        deals: [], loans: [], last_deal: 0,
     }
 }
 
@@ -102,16 +115,34 @@ priv fn Beyond.on_the_way(b: Beyond) -> Vec<Entity> {
 }
 
 /// Lets go of whoever nobody has shown for a while, and makes the rest findable.
-pub fn Beyond.refresh(mut b: Beyond, now_ns: u64) {
+pub fn Beyond.refresh(mut b: Beyond, now_ns: u64, tick: u32) {
+    b.there.tick = tick
     let gone: Vec<u32> = []
     b.ghosts.for_each { id, g => if now_ns > g.until_ns { gone.push(id) } }
     for id in gone { b.forget(id) }
     b.there.reindex()
 }
 
-/// Shows server `zone`, whose neighbour port is at `to`, everyone in `strip`. Call it once a tick. `stamp` must
+/// The server that `id` stands on, and its id there. `None` for whoever is just on their way.
+pub fn Beyond.home_of(b: Beyond, id: u32) -> Option<(u32, u32)> {
+    let .Some(g) = b.ghosts.lookup(id) else { return .None }
+    if g.origin == 0 { .None } else { .Some(((g.origin >> 32).to_u32(), g.origin.to_u32())) }
+}
+
+/// The id under which our players see `character`, who stands across the border.
+pub fn Beyond.id_of(b: Beyond, character: u64) -> Option<u32> { b.by_character.lookup(character) }
+
+/// What our position `(x, y)` is called on server `zone`.
+pub fn Beyond.over_there(b: Beyond, zone: u32, x: i32, y: i32) -> (i32, i32) {
+    let (dx, dy) = b.shifts.lookup(zone) ?? (0, 0)
+    (x + dx, y + dy)
+}
+
+/// Shows server `zone`, whose neighbour port is at `to`, everyone in `strip`, and sends what we have to say to it. Call it once a tick. `stamp` must
 /// rise with every call, across restarts too: use the wall clock.
 pub fn Server.show_neighbour<G>(mut s: Server<G>, fd: std.os.Fd, to: std.sys.SocketAddr, zone: u32, strip: Strip, stamp: u64) needs { std.sys.Net } {
+    s.beyond.shifts.insert(zone, (strip.dx, strip.dy))
+    s.keep_in_touch(fd, to, zone, stamp)
     s.msg.clear()
     for e in s.world.entities { s.draw(fd, to, zone, strip, stamp, e, s.world.label(e.id)) }
     // Whoever is on their way over there stays in the picture until they are.
@@ -146,15 +177,16 @@ priv fn Server.draw<G>(
     if s.msg.len() + LARGEST + 8 > MAX_DATAGRAM { s.post_picture(fd, to) }
 }
 
-priv fn Server.post_picture<G>(mut s: Server<G>, fd: std.os.Fd, to: std.sys.SocketAddr) needs { std.sys.Net } {
+pub fn Server.post_picture<G>(mut s: Server<G>, fd: std.os.Fd, to: std.sys.SocketAddr) needs { std.sys.Net } {
     s.msg.push_u64_le(s.beyond.key.hash24(s.msg))
     let sent: Option<u64> = try { .Some(std.sys.Net.send_to(fd, to, s.msg)?) } catch { std.sys.IoError { .. } => .None }
     if sent is .None { s.stats.send_errors += 1 }
     s.msg.clear()
 }
 
-/// Takes in a datagram that arrived on our neighbour port. Answers whether it was a genuine picture for us.
+/// Takes in a datagram that arrived on our neighbour port. Answers whether it was genuine and for us.
 pub fn Server.hear_neighbour<G>(mut s: Server<G>, d: [u8], now_ns: u64) -> bool {
+    if d.len() > 0 && d[0] == LINK_TAG { return s.beyond.hear_link(s.number, d, now_ns) }
     if d.len() < PICTURE_HEAD + 8 || d[0] != PICTURE_TAG { return false }
     let end = d.len() - 8
     if std.bytes.load_u64_le(d, end) != s.beyond.key.hash24(d[..end]) { return false }

@@ -1,0 +1,280 @@
+/// Trades between two players on different servers, so that both get what was agreed or neither does.
+///
+/// The server that starts the deal stores it. It asks the other to `LEND` its player's record. That one says
+/// what its player would have after the trade (`LENT`), and from then on leaves that record alone. The first
+/// writes both records in one transaction, and tells how it went (`VERDICT`). Should it fall silent first, the
+/// lender writes the record itself, and the database lets only one of them win. So whichever server dies, and
+/// whenever it does, nothing is lost or copied.
+///
+/// This is the only place where a server writes a record for another, and always with that one's own bytes.
+namespace rampage
+
+priv const LEND: u8 = 1
+priv const LENT: u8 = 2
+priv const CANNOT: u8 = 3
+priv const VERDICT: u8 = 4
+
+/// What a game asked for with `Beyond.deal`.
+pub struct Wish { priv here: u64, priv gives: Vec<u8>, priv zone: u32, priv there: u64, priv gets: Vec<u8> }
+
+/// A trade that we store.
+pub struct Deal {
+    priv id: u64,
+    priv zone: u32,
+    /// Our player, or 0 if they left before anything was stored.
+    priv here: u64,
+    priv there: u64,
+    priv gives: Vec<u8>,
+    priv gets: Vec<u8>,
+    /// Their record has arrived and is with the database, together with ours.
+    priv submitted: bool = false,
+}
+
+/// A trade that server `zone` stores, for which we lend it the record of our player `here`.
+pub struct Loan {
+    priv id: u64,
+    priv zone: u32,
+    priv here: u64,
+    priv there: u64,
+    priv gives: Vec<u8>,
+    priv gets: Vec<u8>,
+    /// 0 while an earlier save is still under way and we haven't lent anything.
+    priv ticket: u64 = 0,
+    priv version: u64 = 0,
+    /// What our player had without the trade.
+    priv undo: Vec<u8> = [],
+    /// We gave up on the other server and ask the database.
+    priv seized: bool = false,
+}
+
+/// Trades what `here`, who plays on this server, `gives` for what `there`, who plays on server `zone`, gives.
+/// Both players must have agreed. What the bytes mean is up to the game: it is asked what each would have after
+/// that (`Game.after_deal`). Then both get `Game.dealt` and `Game.traded`, or both get `Game.no_deal`, each on
+/// their own server.
+pub fn Beyond.deal(mut b: Beyond, here: u64, gives: [u8], zone: u32, there: u64, gets: [u8]) {
+    b.wishes.push(Wish { here, gives: gives.to_vec(), zone, there, gets: gets.to_vec() })
+}
+
+/// The part of a tick that has to do with other servers.
+pub fn Server.reach_across<G: Game>(mut s: Server<G>) {
+    for zone in std.mem.take(mut s.beyond.lost) {
+        s.game.parted(mut s.world, zone)
+        s.part_deals(zone)
+    }
+    for h in std.mem.take(mut s.beyond.heard) {
+        if h.paper { s.read_paper(h.zone, h.bytes) } else { s.game.heard(mut s.world, mut s.beyond, h.zone, h.bytes) }
+    }
+    s.game.across(mut s.world, mut s.beyond)
+    for w in std.mem.take(mut s.beyond.wishes) { s.propose(w) }
+    s.lend_more()
+    for (id, done) in std.mem.take(mut s.books.verdicts) {
+        let .Some(i) = (s.beyond.deals.find_index { d => d.id == id }) else { continue }
+        // If the line broke since, they ask the database.
+        let _ = s.beyond.send_paper(s.beyond.deals[i].zone, verdict(id, done))
+        if done { s.game.traded(mut s.world, s.beyond.deals[i].here, s.beyond.deals[i].there) }
+        s.beyond.deals.retain { d => d.id != id }
+    }
+}
+
+priv fn verdict(id: u64, done: bool) -> Vec<u8> {
+    let d: Vec<u8> = [VERDICT]
+    d.push_u64_le(id)
+    d.push(if done { 1 } else { 0 })
+    d
+}
+
+priv fn Server.entity_of<G>(s: Server<G>, character: u64) -> Option<Entity> {
+    let .Some(i) = s.playing(character) else { return .None }
+    let .Some(at) = s.world.find(s.sessions[i].entity) else { return .None }
+    .Some(s.world.entities[at])
+}
+
+priv fn Server.propose<G: Game>(mut s: Server<G>, w: Wish) {
+    let .Some(e) = s.entity_of(w.here) else { return }
+    if s.world.is_promised(w.here) || w.here == w.there || s.game.after_deal(e, w.gives, w.gets) is .None {
+        s.game.no_deal(mut s.world, w.here, w.there)
+        return
+    }
+    // Ids must not come back after a restart, and the clock doesn't either.
+    s.beyond.last_deal = std.num.max(s.beyond.last_deal + 1, s.unix_s << 20)
+    let id = s.beyond.last_deal
+    let d: Vec<u8> = [LEND]
+    d.push_u64_le(id)
+    d.push_u64_le(w.here)
+    d.push_u64_le(w.there)
+    d.push_u32_le(w.gives.len().to_u32())
+    d.push_bytes(w.gives)
+    d.push_bytes(w.gets)
+    if d.len() > MAX_PAPER || !s.beyond.send_paper(w.zone, d) {
+        s.game.no_deal(mut s.world, w.here, w.there)
+        return
+    }
+    let _ = s.world.promised.insert(w.here)
+    s.beyond.deals.push(Deal { id, zone: w.zone, here: w.here, there: w.there, gives: w.gives.clone(), gets: w.gets.clone() })
+}
+
+priv fn Server.read_paper<G: Game>(mut s: Server<G>, zone: u32, d: [u8]) {
+    if d.len() < 9 { return }
+    let id = std.bytes.load_u64_le(d, 1)
+    match d[0] {
+        LEND => {
+            if d.len() < 29 { return }
+            let split = 29 + std.bytes.load_u32_le(d, 25).to_u64()
+            if split > d.len() { return }
+            // What they get is what ours gives.
+            let loan = Loan {
+                id, zone, there: std.bytes.load_u64_le(d, 9), here: std.bytes.load_u64_le(d, 17),
+                gets: d[29..split].to_vec(), gives: d[split..].to_vec(),
+            }
+            if s.playing(loan.here) is .None || s.world.is_promised(loan.here) { s.decline(loan); return }
+            let _ = s.world.promised.insert(loan.here)
+            s.beyond.loans.push(move loan)
+        }
+        LENT => {
+            if d.len() < 17 { return }
+            let .Some(i) = (s.beyond.deals.find_index { x => x.id == id && x.zone == zone && !x.submitted }) else { return }
+            let theirs = Record { character: s.beyond.deals[i].there, version: std.bytes.load_u64_le(d, 9), data: d[17..].to_vec() }
+            if s.sign(i, move theirs) { return }
+            let _ = s.beyond.send_paper(zone, verdict(id, false))
+            s.drop_deal(id)
+        }
+        CANNOT => s.drop_deal(id)
+        VERDICT => {
+            if d.len() != 10 { return }
+            let .Some(i) = (s.beyond.loans.find_index { l => l.id == id && l.zone == zone && !l.seized }) else { return }
+            s.settle(i, if d[9] == 1 { .Done } else { .Off })
+        }
+        _ => {}
+    }
+}
+
+/// Everything is there: gives and takes on our side, and stores both records as one. `false` if our player
+/// can't any more.
+priv fn Server.sign<G: Game>(mut s: Server<G>, i: u64, move theirs: Record) -> bool {
+    let here = s.beyond.deals[i].here
+    let .Some(e) = s.entity_of(here) else { return false }
+    if s.game.after_deal(e, s.beyond.deals[i].gives, s.beyond.deals[i].gets) is .None || !s.books.is_online(here) { return false }
+    s.game.dealt(mut s.world, here, s.beyond.deals[i].gives, s.beyond.deals[i].gets)
+    let after = s.entity_of(here) ?? e
+    let _ = s.books.trade_abroad(here, s.game.save(after), s.beyond.deals[i].id, move theirs)
+    s.beyond.deals[i].submitted = true
+    let _ = s.world.promised.remove(here)
+    true
+}
+
+/// Forgets a deal for which nothing was stored.
+priv fn Server.drop_deal<G: Game>(mut s: Server<G>, id: u64) {
+    let .Some(i) = (s.beyond.deals.find_index { d => d.id == id && !d.submitted }) else { return }
+    let here = s.beyond.deals[i].here
+    let there = s.beyond.deals[i].there
+    s.beyond.deals.retain { d => d.id != id }
+    if here == 0 { return }
+    let _ = s.world.promised.remove(here)
+    s.game.no_deal(mut s.world, here, there)
+}
+
+/// We can't lend what `l` asks for. Our player, if they are here, hears that the deal is off.
+priv fn Server.decline<G: Game>(mut s: Server<G>, l: Loan) {
+    let d: Vec<u8> = [CANNOT]
+    d.push_u64_le(l.id)
+    let _ = s.beyond.send_paper(l.zone, d)
+    if s.playing(l.here) is .Some(_) { s.game.no_deal(mut s.world, l.here, l.there) }
+}
+
+/// Lends the records we were asked for, as soon as nothing older has to be stored about them.
+priv fn Server.lend_more<G: Game>(mut s: Server<G>) {
+    let i: u64 = 0
+    while i < s.beyond.loans.len() {
+        let here = s.beyond.loans[i].here
+        if s.beyond.loans[i].ticket != 0 { i += 1; continue }
+        let after: Option<Vec<u8>> = .None
+        if s.entity_of(here) is .Some(e) {
+            after = s.game.after_deal(e, s.beyond.loans[i].gives, s.beyond.loans[i].gets)
+            s.beyond.loans[i].undo = s.game.save(e)
+        }
+        if after is .Some(data) {
+            if data.len() + 17 <= MAX_PAPER {
+                let .Some((ticket, version)) = s.books.lend(here) else { i += 1; continue }
+                s.beyond.loans[i].ticket = ticket
+                s.beyond.loans[i].version = version
+                let d: Vec<u8> = [LENT]
+                d.push_u64_le(s.beyond.loans[i].id)
+                d.push_u64_le(version)
+                d.push_bytes(data)
+                // If the line breaks here, `parted` is on its way.
+                let _ = s.beyond.send_paper(s.beyond.loans[i].zone, d)
+                i += 1
+                continue
+            }
+        }
+        s.forgo(i)
+    }
+}
+
+/// Calls off loan `i`, for which we haven't lent anything.
+priv fn Server.forgo<G: Game>(mut s: Server<G>, i: u64) {
+    let l = try { s.beyond.loans.swap_remove(i)? } catch { NotFound => return }
+    let _ = s.world.promised.remove(l.here)
+    s.decline(l)
+}
+
+/// It is known what became of loan `i`.
+priv fn Server.settle<G: Game>(mut s: Server<G>, i: u64, how: Outcome) {
+    let l = try { s.beyond.loans.swap_remove(i)? } catch { NotFound => return }
+    let _ = s.world.promised.remove(l.here)
+    if s.playing(l.here) is .Some(_) {
+        if how == .Done {
+            s.game.dealt(mut s.world, l.here, l.gives, l.gets)
+            s.game.traded(mut s.world, l.here, l.there)
+        } else {
+            s.game.no_deal(mut s.world, l.here, l.there)
+        }
+        // Whatever was waiting to be saved didn't know how this would end.
+        if s.entity_of(l.here) is .Some(e) { s.books.save(l.here, s.game.save(e)) }
+    }
+    s.books.returned(l.here, l.ticket, how)
+}
+
+/// The database answered the save with this ticket. If we made it to settle a loan, this settles it: it is
+/// `refused` exactly when the other server had stored the trade already.
+pub fn Server.loan_settled<G: Game>(mut s: Server<G>, ticket: u64, refused: bool) -> bool {
+    let .Some(i) = (s.beyond.loans.find_index { l => l.seized && l.ticket == ticket }) else { return false }
+    s.settle(i, if refused { .Done } else { .Seized })
+    true
+}
+
+priv fn Server.seize<G>(mut s: Server<G>, i: u64) {
+    if s.beyond.loans[i].seized { return }
+    s.beyond.loans[i].seized = true
+    s.books.seize(s.beyond.loans[i].here, s.beyond.loans[i].ticket, s.beyond.loans[i].version, s.beyond.loans[i].undo.clone())
+}
+
+/// The line to server `zone` broke, and with it whatever papers were on their way.
+priv fn Server.part_deals<G: Game>(mut s: Server<G>, zone: u32) {
+    let ids: Vec<u64> = []
+    for d in s.beyond.deals { if d.zone == zone && !d.submitted { ids.push(d.id) } }
+    for id in ids { s.drop_deal(id) }
+    let i: u64 = 0
+    while i < s.beyond.loans.len() {
+        if s.beyond.loans[i].zone != zone { i += 1 } else if s.beyond.loans[i].ticket == 0 { s.forgo(i) } else { s.seize(i); i += 1 }
+    }
+}
+
+/// The player who controls `e` is about to leave.
+pub fn Server.leave_a_deal<G: Game>(mut s: Server<G>, e: Entity) {
+    if !s.world.is_promised(e.character) { return }
+    for d in mut s.beyond.deals {
+        if d.here == e.character && !d.submitted { d.here = 0; let _ = s.world.promised.remove(e.character) }
+    }
+    let .Some(i) = (s.beyond.loans.find_index { l => l.here == e.character }) else { return }
+    if s.beyond.loans[i].ticket == 0 { s.forgo(i); return }
+    if s.game.after_deal(e, s.beyond.loans[i].gives, s.beyond.loans[i].gets) is .Some(data) { s.books.leave_if_done(e.character, data) }
+}
+
+/// We are closing, so nobody will read us a verdict: ask the database.
+pub fn Server.call_in_loans<G: Game>(mut s: Server<G>) {
+    let i: u64 = 0
+    while i < s.beyond.loans.len() {
+        if s.beyond.loans[i].ticket == 0 { s.forgo(i) } else { s.seize(i); i += 1 }
+    }
+}

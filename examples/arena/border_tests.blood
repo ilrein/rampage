@@ -1,0 +1,286 @@
+/// Two arenas next to each other, and what players do to each other across the border.
+namespace arena.border_tests
+
+priv const TICK_NS: u64 = 50_000_000
+priv const KEY: [u8; 32] = [7; 32]
+priv const NOW_S: u64 = 1_800_000_000
+priv const SIZE: i32 = 100_000
+priv const START: u64 = 100
+/// What to add to a position in the west to get the one in the east.
+priv const EAST: i32 = -96_500
+
+struct Drawer { rows: Map<u64, (u64, Vec<u8>)> }
+
+fn Drawer.write(mut db: Drawer, records: [rampage.Record]) -> bool {
+    for r in records {
+        let (version, _) = db.rows.lookup(r.character) ?? (0, [])
+        if version + 1 != r.version { return false }
+    }
+    for r in records { db.rows.insert(r.character, (r.version, r.data.clone())) }
+    true
+}
+
+fn Drawer.total(db: Drawer) -> u64 {
+    let sum: u64 = 0
+    db.rows.for_each { _, row =>
+        if cluster.Record.decode(row.1) is .Some(r) { sum += std.bytes.load_u64_le(r.data, 10) }
+    }
+    sum
+}
+
+fn Drawer.serve(mut db: Drawer, mut s: rampage.Server<arena.Arena>, fd: std.os.Fd) needs { std.sys.Net } {
+    for w in std.mem.take(mut s.books.work) {
+        match w {
+            .Load { character } => {
+                if db.rows.lookup(character) is .Some((version, data)) { s.loaded(fd, character, version, .Some(data.clone())) }
+                else { s.loaded(fd, character, 0, .None) }
+            }
+            .Save { ticket, records } => if db.write(records) { s.saved(fd, ticket) } else { s.stale(fd, ticket) }
+        }
+    }
+}
+
+fn open_socket(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+struct Person { who: u64, line: rampage.Client, heard: Vec<rampage.Message> }
+
+fn login(who: u64, field: u32, now: u64) -> rampage.Client needs { std.sys.Random } fails { std.os.Errno } {
+    let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)?
+    let random: [u8; 64] = [0; 64]
+    for i in 0..64u64 { random[i] = fresh[i] }
+    let grant = rampage.Grant.issue(KEY, random, who, rampage.Name.of(std.bytes.of_str("P$who")), field, NOW_S + now / 1_000_000_000 + 60)
+    rampage.Client.new(std.sys.SocketAddr.localhost((7776 + field).to_u16()), move grant, std.bytes.load_u64_le(fresh, 64))
+}
+
+/// Both servers and what they share.
+struct Coast { west: rampage.Server<arena.Arena>, east: rampage.Server<arena.Arena>, db: Drawer }
+
+fn field(number: u32) -> rampage.Server<arena.Arena> needs { std.sys.Random } fails { std.os.Errno } {
+    let g = arena.Arena.new(number.to_u64())
+    let places = [std.sys.SocketAddr.localhost(7777), std.sys.SocketAddr.localhost(7778)]
+    g.row.push(arena.Row.new(places.to_vec(), cluster.Zone.with_holder(number, number.to_u64()), KEY))
+    rampage.Server.new(move g, KEY, number, rampage.Config { world_size: SIZE })?
+}
+
+fn Coast.new() -> Coast needs { std.sys.Random } fails { std.os.Errno } {
+    Coast { west: field(1)?, east: field(2)?, db: Drawer { rows: Map.new() } }
+}
+
+/// Stores `who` with `START` gold, at `x` on field `number`.
+fn Coast.settle(mut c: Coast, who: u64, number: u32, x: i32) {
+    let data: Vec<u8> = []
+    data.push_u32_le(x.to_u32())
+    data.push_u32_le(50_000)
+    data.push_u16_le(100)
+    data.push_u64_le(START)
+    let record = cluster.Zone.with_holder(number, 99).keep(cluster.Character { id: who, x, y: 50_000, data })
+    c.db.rows.insert(who, (1, record))
+}
+
+fn step(mut s: rampage.Server<arena.Arena>, mut db: Drawer, fd: std.os.Fd, back: std.os.Fd, now: u64)
+    needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    s.receive(fd, now, NOW_S + now / 1_000_000_000)
+    db.serve(mut s, fd)
+    s.tick(fd, now)
+    db.serve(mut s, fd)
+    arena.hand_over(mut s)
+    arena.gossip(mut s, back, now, NOW_S * 1_000_000_000 + now, 40_000, 100)
+}
+
+fn Person.act(mut p: Person, sock: std.os.Fd, now: u64, input: rampage.Input) needs { std.sys.Net } {
+    p.line.update(sock, now, input)
+    while p.line.mail.next() is .Some(m) { p.heard.push(move m) }
+}
+
+fn about(what: u8, id: u32) -> Vec<u8> {
+    let d: Vec<u8> = [what]
+    d.push_u32_le(id)
+    d
+}
+
+fn number(what: u8, n: u64) -> Vec<u8> {
+    let d: Vec<u8> = [what]
+    d.push_u64_le(n)
+    d
+}
+
+/// The newest message of kind `what`.
+fn Person.last(p: Person, what: u8) -> Option<Vec<u8>> {
+    let last: Option<Vec<u8>> = .None
+    for m in p.heard { if m.lane == rampage.LANE_EVENTS && m.body[0] == what { last = .Some(m.body.clone()) } }
+    last
+}
+
+fn Person.table(p: Person) -> [u64; 3] {
+    let .Some(m) = p.last(2) else { return [0, 0, 0] }
+    [std.bytes.load_u64_le(m, 5), std.bytes.load_u64_le(m, 13), std.bytes.load_u64_le(m, 21)]
+}
+
+fn Person.says(mut p: Person, bytes: [u8]) { let _ = p.line.mail.queue(rampage.LANE_EVENTS, bytes) }
+
+/// Forgets what is old news.
+fn Person.tidy(mut p: Person) { if p.heard.len() > 40 { p.heard.drop_front(20) } }
+
+/// Who the other player is on this one's screen.
+fn Person.other(p: Person) -> u32 {
+    for e in p.line.seen { if e.kind == arena.PLAYER && e.id != p.line.entity { return e.id } }
+    0
+}
+
+test "players talk, fight and trade across the border, through packet loss" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live, std.tasks.Tasks.Deterministic,
+    } {
+        std.sim.TapeCtrl.seed(seed)
+        let fd1 = open_socket(7777)?
+        defer std.sys.Net.close_quiet(move fd1)
+        let fd2 = open_socket(7778)?
+        defer std.sys.Net.close_quiet(move fd2)
+        let back1 = open_socket(7877)?
+        defer std.sys.Net.close_quiet(move back1)
+        let back2 = open_socket(7878)?
+        defer std.sys.Net.close_quiet(move back2)
+        let sock_a = open_socket(0)?
+        defer std.sys.Net.close_quiet(move sock_a)
+        let sock_b = open_socket(0)?
+        defer std.sys.Net.close_quiet(move sock_b)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 5, max_jitter_ns: 40_000_000 })
+        let c = Coast.new()?
+        c.settle(1, 1, 97_000)
+        c.settle(2, 2, 1_500)
+        let a = Person { who: 1, line: login(1, 1, 0)?, heard: [] }
+        let b = Person { who: 2, line: login(2, 2, 0)?, heard: [] }
+        // Whoever is further west asks for the trade, or the other one does.
+        let from_west = seed % 2 == 0
+        let stage: u64 = 0
+        let since: u64 = 0
+        let tick: u64 = 0
+        while stage < 9 {
+            tick += 1
+            assert tick < 1500
+            std.sim.ClockCtrl.advance(TICK_NS)
+            let now = std.sim.ClockCtrl.peek_ns()
+            a.act(sock_a, now, rampage.Input { buttons: if stage == 7 && tick <= since + 8 { arena.ATTACK } else { 0 } })
+            b.act(sock_b, now, rampage.Input {})
+            step(mut c.west, mut c.db, fd1, back1, now)
+            step(mut c.east, mut c.db, fd2, back2, now)
+            assert c.db.total() == 2 * START
+            let before = stage
+            if stage == 0 && a.other() != 0 && b.other() != 0 && c.west.beyond.is_linked(2) && c.east.beyond.is_linked(1) {
+                let _ = a.line.mail.queue(rampage.LANE_CHAT, b"hello over there")
+                stage = 1
+            } else if stage == 1 {
+                for m in b.heard {
+                    if m.lane == rampage.LANE_CHAT { assert m.body[4..] == b"hello over there" && std.bytes.load_u32_le(m.body, 0) == b.other(); stage = 2 }
+                }
+                if stage == 2 { if from_west { a.says(about(1, a.other())) } else { b.says(about(1, b.other())) } }
+            } else if stage == 2 {
+                if from_west && b.last(1) == .Some(about(1, b.other())) { b.says(about(2, b.other())); stage = 3 }
+                if !from_west && a.last(1) == .Some(about(1, a.other())) { a.says(about(2, a.other())); stage = 3 }
+            } else if stage == 3 && a.last(2) is .Some(_) && b.last(2) is .Some(_) {
+                a.says(number(3, 30))
+                b.says(number(3, 101))
+                b.says(number(3, 4))
+                stage = 4
+            } else if stage == 4 && a.table()[0] == b.table()[0] && a.table()[1..] == [30u64, 4] && b.table()[1..] == [4u64, 30] {
+                a.says(number(4, a.table()[0]))
+                b.says(number(4, b.table()[0]))
+                stage = 5
+            } else if stage == 5 && a.last(3) is .Some(_) && b.last(3) is .Some(_) {
+                assert a.last(5) == .Some(number(5, 74)) && b.last(5) == .Some(number(5, 126)) && a.last(4) is .None && b.last(4) is .None
+                assert c.west.game.gold_of(1) == 74 && c.east.game.gold_of(2) == 126
+                stage = 6
+            } else if stage == 6 && tick > since + 10 {
+                stage = 7
+            } else if stage == 7 {
+                for e in c.east.world.entities { if e.character == 2 && e.hp < 100 { stage = 8 } }
+            } else if stage == 8 && tick > since + 100 {
+                // Everyone near sees the health they have left, and the attacker lost none.
+                let left: u16 = 0
+                for e in c.east.world.entities { if e.character == 2 { left = e.hp } }
+                assert left > 0 && a.line.seen.any({ e => e.id == a.other() && e.hp == left })
+                assert c.west.world.entities.any { e => e.character == 1 && e.hp == 100 }
+                stage = 9
+            }
+            if stage != before { since = tick }
+        }
+    }
+}
+
+test "whatever people try at the border, no gold is copied or lost" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live, std.tasks.Tasks.Deterministic,
+    } {
+        std.sim.TapeCtrl.seed(seed)
+        let fd1 = open_socket(7777)?
+        defer std.sys.Net.close_quiet(move fd1)
+        let fd2 = open_socket(7778)?
+        defer std.sys.Net.close_quiet(move fd2)
+        let back1 = open_socket(7877)?
+        defer std.sys.Net.close_quiet(move back1)
+        let back2 = open_socket(7878)?
+        defer std.sys.Net.close_quiet(move back2)
+        let sock1 = open_socket(0)?
+        defer std.sys.Net.close_quiet(move sock1)
+        let sock2 = open_socket(0)?
+        defer std.sys.Net.close_quiet(move sock2)
+        let sock3 = open_socket(0)?
+        defer std.sys.Net.close_quiet(move sock3)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 8, max_jitter_ns: 30_000_000 })
+        let c = Coast.new()?
+        let people: Vec<Person> = []
+        for who in 1u64..=3 {
+            c.settle(who, 1, 95_000)
+            people.push(Person { who, line: login(who, 1, 0)?, heard: [] })
+        }
+        let dice = arena.Arena.new(seed * 2 + 1)
+        let dx: [i8; 3] = [0, 0, 0]
+        for tick in 1u64..2400 {
+            std.sim.ClockCtrl.advance(TICK_NS)
+            let now = std.sim.ClockCtrl.peek_ns()
+            for i in 0..3u64 {
+                if dice.roll(60) == 0 { dx[i] = [-60i8, 0, 0, 60][dice.roll(4)] }
+                // They stay close to the border.
+                if people[i].line.me() is .Some(me) {
+                    let x = if c.west.playing(i + 1) is .Some(_) { me.x } else { me.x - EAST }
+                    if x < 94_000 { dx[i] = 60 }
+                    if x > 102_000 { dx[i] = -60 }
+                }
+                if people[i].line.phase == .Over {
+                    if people[i].line.follow(now) is .Some(next) { people[i].line = move next } else { people[i].line = login(i + 1, 1, now)? }
+                }
+                if tick > 2250 || dice.roll(6) != 0 { continue }
+                let seen: Vec<u32> = []
+                for e in people[i].line.seen { if e.kind == arena.PLAYER && e.id != people[i].line.entity { seen.push(e.id) } }
+                if seen.len() == 0 { continue }
+                let id = seen[dice.roll(seen.len())]
+                // Mostly what makes sense: accept what was asked, agree to what was shown.
+                let d = match dice.roll(12) {
+                    0 | 1 | 2 => about(1, id)
+                    3 | 4 | 5 => if people[i].last(1) is .Some(m) { about(2, std.bytes.load_u32_le(m, 1)) } else { about(2, id) }
+                    6 | 7 => number(3, dice.roll(150))
+                    8 | 9 | 10 => number(4, people[i].table()[0])
+                    _ => if dice.roll(4) == 0 { [5u8].to_vec() } else { number(4, people[i].table()[0]) }
+                }
+                people[i].says(d)
+            }
+            people[0].act(sock1, now, rampage.Input { dx: dx[0] })
+            people[1].act(sock2, now, rampage.Input { dx: dx[1] })
+            people[2].act(sock3, now, rampage.Input { dx: dx[2] })
+            step(mut c.west, mut c.db, fd1, back1, now)
+            step(mut c.east, mut c.db, fd2, back2, now)
+            assert c.db.total() == 3 * START
+            for i in 0..3u64 { people[i].tidy() }
+        }
+        // In the end nobody is stuck, or believes in a trade that the other server doesn't know.
+        for who in 1u64..=3 {
+            assert !c.west.world.is_promised(who) && !c.east.world.is_promised(who)
+            if c.east.game.away.lookup(who) is .Some(a) { assert !a.open || c.west.game.trades.find(who) is .Some(_) }
+        }
+    }
+}

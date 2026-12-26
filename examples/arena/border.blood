@@ -1,0 +1,106 @@
+/// What players do to whoever stands across the border: hit them, and talk to them.
+///
+/// A server only changes what it owns. So it tells the neighbour what happened, and that one takes the health
+/// off its own wolf or player, or passes the words on to whoever is in earshot there.
+namespace arena
+
+/// The first byte of what servers tell each other.
+/// - 1, then per hit: target's entity id there u32, x i32, y i32 of where they were.
+/// - 2, speaker's character u64, x i32, y i32, text.
+/// - 3 and 4 are in trade.blood.
+priv const HITS: u8 = 1
+priv const SHOUT: u8 = 2
+pub const ORDER: u8 = 3
+pub const NEWS: u8 = 4
+
+/// Hits can't wait behind trades, and may be dropped if the other server doesn't keep up.
+priv const LANE_HITS: u64 = 2
+priv const HIT: u64 = 12
+priv const HITS_PER_MESSAGE: u64 = 80
+
+pub struct Shout { who: u64, x: i32, y: i32, text: Vec<u8> }
+
+/// A trade that both agreed to, with someone on another server.
+pub struct Deal { here: u64, gives: Vec<u8>, there: u64, gets: Vec<u8> }
+
+/// Whoever of ours attacks hits those across the border too.
+pub fn Arena.strike_across(mut g: Arena, w: rampage.World, mut b: rampage.Beyond) {
+    if b.there.entities.len() == 0 { return }
+    let hits: Map<u32, Vec<u8>> = Map.new()
+    for e in w.entities {
+        if e.input.buttons & ATTACK == 0 || e.kind != PLAYER { continue }
+        b.there.near(e.x, e.y, SEARCH, mut g.near)
+        for n in g.near {
+            let target = b.there.entities[n.at]
+            if target.kind == GOLD || !in_reach(e, b.there.where_was(n.at, e.sees)) { continue }
+            let .Some((zone, id)) = b.home_of(target.id) else { continue }
+            let (x, y) = b.over_there(zone, target.x, target.y)
+            let m = hits.remove(zone) ?? [HITS]
+            m.push_u32_le(id)
+            m.push_u32_le(x.to_u32())
+            m.push_u32_le(y.to_u32())
+            if m.len() > HIT * HITS_PER_MESSAGE {
+                let _ = b.tell(zone, LANE_HITS, m)
+                m = [HITS]
+            }
+            hits.insert(zone, move m)
+        }
+    }
+    for (zone, m) in hits.entries() { if m.len() > 1 { let _ = b.tell(zone, LANE_HITS, m) } }
+}
+
+/// Passes on what our players said to servers that have someone in earshot, and starts the trades that were
+/// agreed on.
+pub fn Arena.shout_across(mut g: Arena, mut b: rampage.Beyond) {
+    for s in std.mem.take(mut g.shouts) {
+        let told: Vec<u32> = []
+        b.there.near(s.x, s.y, EARSHOT, mut g.near)
+        for n in g.near {
+            let e = b.there.entities[n.at]
+            let .Some((zone, _)) = b.home_of(e.id) else { continue }
+            if e.character == 0 || told.contains(zone) { continue }
+            told.push(zone)
+            let (x, y) = b.over_there(zone, s.x, s.y)
+            let m: Vec<u8> = [SHOUT]
+            m.push_u64_le(s.who)
+            m.push_u32_le(x.to_u32())
+            m.push_u32_le(y.to_u32())
+            m.push_bytes(s.text)
+            let _ = b.tell(zone, rampage.LANE_CHAT, m)
+        }
+    }
+    for d in std.mem.take(mut g.deals) { b.deal(d.here, d.gives, g.far.lookup(d.there) ?? 0, d.there, d.gets) }
+}
+
+/// Takes in what our own code on server `from` told us.
+pub fn Arena.listen(mut g: Arena, mut w: rampage.World, b: rampage.Beyond, from: u32, d: [u8]) {
+    if d.len() == 0 { return }
+    match d[0] {
+        HITS => {
+            let at: u64 = 1
+            while at + HIT <= d.len() {
+                if w.find(std.bytes.load_u32_le(d, at)) is .Some(i) {
+                    let e = w.entities[i]
+                    let dx = e.x.to_i64() - std.bytes.load_i32_le(d, at + 4).to_i64()
+                    let dy = e.y.to_i64() - std.bytes.load_i32_le(d, at + 8).to_i64()
+                    // Unless they died meanwhile, and are back somewhere else.
+                    let far = SEARCH.to_i64()
+                    if e.kind != GOLD && dx * dx + dy * dy <= far * far { w.entities[i].hp -= std.num.min(e.hp, DAMAGE) }
+                }
+                at += HIT
+            }
+        }
+        SHOUT => {
+            if d.len() < 18 { return }
+            let who = std.bytes.load_u64_le(d, 1)
+            let entity = if g.entity_of(who) != 0 { g.entity_of(who) } else { b.id_of(who) ?? return }
+            let line: Vec<u8> = []
+            line.push_u32_le(entity)
+            line.push_bytes(d[17..])
+            w.tell_near(std.bytes.load_i32_le(d, 9), std.bytes.load_i32_le(d, 13), EARSHOT, rampage.LANE_CHAT, line)
+        }
+        ORDER => g.hear_order(mut w, b, from, d)
+        NEWS => g.hear_news(mut w, from, d)
+        _ => {}
+    }
+}

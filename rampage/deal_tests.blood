@@ -1,0 +1,314 @@
+/// Trades between players on two servers, while packets get lost, lines break, servers crash and the
+/// database dawdles.
+namespace rampage.deal_tests
+
+priv const TICK_NS: u64 = 50_000_000
+priv const KEY: [u8; 32] = [7; 32]
+priv const NOW_S: u64 = 1_800_000_000
+priv const SIZE: i32 = 100_000
+priv const STEP: i32 = 96_000
+priv const START: u64 = 100
+
+struct Dice { d: u64 }
+
+fn Dice.roll(mut r: Dice, n: u64) -> u64 {
+    let d = r.d
+    d = d ^ (d << 13)
+    d = d ^ (d >> 7)
+    d = d ^ (d << 17)
+    r.d = d
+    (d >> 8) % n
+}
+
+/// Everyone stands near the border and trades gold with whoever is on the other side.
+struct Market {
+    gold: Map<u64, u64>,
+    dice: Dice,
+    /// One in how many ticks someone proposes something; 0 for never.
+    every: u64,
+    done: u64 = 0,
+    off: u64 = 0,
+    parted: u64 = 0,
+    heard: Vec<u8> = [],
+}
+
+fn purse(gold: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u64_le(gold)
+    // Longer than one packet.
+    for i in 0..1500u64 { d.push(((gold + i) % 251).to_u8()) }
+    d
+}
+
+fn amount(d: [u8]) -> u64 { std.bytes.load_u64_le(d, 0) }
+
+fn Market.of(g: Market, c: u64) -> u64 { g.gold.lookup(c) ?? 0 }
+
+impl rampage.Game for Market {
+    fn join(mut g: Self, w: rampage.World, character: u64, saved: Option<Vec<u8>>) -> rampage.Entity {
+        g.gold.insert(character, if saved is .Some(d) { amount(d) } else { START })
+        rampage.Entity { kind: 1, hp: 9, x: if character <= 2 { SIZE - 5000 } else { 5000 }, y: 50_000 }
+    }
+    fn save(g: Self, e: rampage.Entity) -> Vec<u8> { purse(g.of(e.character)) }
+    fn message(mut _g: Self, mut _w: rampage.World, _from: u32, _lane: u64, _bytes: [u8]) {}
+    fn tick(mut g: Self, mut w: rampage.World) {
+        // Now and then two on the same server trade too.
+        if g.every == 0 || g.dice.roll(g.every) != 0 || w.entities.len() < 2 { return }
+        let a = w.entities[0]
+        let b = w.entities[1]
+        if w.is_promised(a.character) || w.is_promised(b.character) { return }
+        let n = g.dice.roll(g.of(a.character) + 1)
+        g.gold.insert(a.character, g.of(a.character) - n)
+        g.gold.insert(b.character, g.of(b.character) + n)
+        w.traded(a.id, b.id)
+    }
+    fn across(mut g: Self, mut w: rampage.World, mut b: rampage.Beyond) {
+        if g.every == 0 || g.dice.roll(g.every) != 0 || w.entities.len() == 0 || b.there.entities.len() == 0 { return }
+        let me = w.entities[g.dice.roll(w.entities.len())]
+        let you = b.there.entities[g.dice.roll(b.there.entities.len())]
+        let .Some((zone, _)) = b.home_of(you.id) else { return }
+        let gives: Vec<u8> = []
+        gives.push_u64_le(g.dice.roll(80))
+        let gets: Vec<u8> = []
+        gets.push_u64_le(g.dice.roll(80))
+        b.deal(me.character, gives, zone, you.character, gets)
+        let _ = b.tell(zone, rampage.LANE_EVENTS, [g.dice.roll(200).to_u8()])
+    }
+    fn heard(mut g: Self, mut _w: rampage.World, mut _b: rampage.Beyond, _from: u32, bytes: [u8]) { g.heard.push(bytes[0]) }
+    fn parted(mut g: Self, mut _w: rampage.World, _zone: u32) { g.parted += 1 }
+    fn after_deal(g: Self, e: rampage.Entity, gives: [u8], gets: [u8]) -> Option<Vec<u8>> {
+        let mine = g.of(e.character)
+        if mine < amount(gives) { .None } else { .Some(purse(mine - amount(gives) + amount(gets))) }
+    }
+    fn dealt(mut g: Self, mut _w: rampage.World, character: u64, gives: [u8], gets: [u8]) {
+        g.gold.insert(character, g.of(character) - amount(gives) + amount(gets))
+    }
+    fn traded(mut g: Self, mut _w: rampage.World, _a: u64, _b: u64) { g.done += 1 }
+    fn no_deal(mut g: Self, mut _w: rampage.World, _character: u64, _other: u64) { g.off += 1 }
+}
+
+/// The database that both servers share, with a queue for each.
+struct Drawer { rows: Map<u64, (u64, Vec<u8>)>, dice: Dice, trouble: bool }
+
+/// What server number `of` asked for. After a crash nobody is there for the answer.
+struct Errand { of: u64, life: u64, work: rampage.Work }
+
+fn Drawer.total(db: Drawer) -> u64 {
+    let sum: u64 = 0
+    db.rows.for_each { _, row => sum += amount(row.1) }
+    sum
+}
+
+/// All or nothing, like the store.
+fn Drawer.write(mut db: Drawer, records: [rampage.Record]) -> bool {
+    let same = true
+    let fits = true
+    for r in records {
+        let (version, data) = db.rows.lookup(r.character) ?? (0, [])
+        if version != r.version || data != r.data { same = false }
+        if version + 1 != r.version { fits = false }
+    }
+    if fits { for r in records { db.rows.insert(r.character, (r.version, r.data.clone())) } }
+    fits || same
+}
+
+/// Does some of what is queued, in order for each server, and answers.
+fn Drawer.serve(mut db: Drawer, mut queue: Vec<Errand>, mut s: rampage.Server<Market>, of: u64, life: u64, fd: std.os.Fd, now: u64) needs { std.sys.Net } {
+    for w in std.mem.take(mut s.books.work) { queue.push(Errand { of, life, work: w.clone() }) }
+    let left: Vec<Errand> = []
+    let blocked = false
+    for q in std.mem.take(mut queue) {
+        if q.of != of || blocked || (db.trouble && db.dice.roll(3) == 0) {
+            if q.of == of { blocked = true }
+            left.push(q.clone())
+            continue
+        }
+        let alive = q.life == life
+        match q.work {
+            .Load { character } => {
+                if !alive { continue }
+                if db.rows.lookup(character) is .Some((version, data)) { s.loaded(fd, character, version, .Some(data.clone())) }
+                else { s.loaded(fd, character, 0, .None) }
+            }
+            .Save { ticket, records } => {
+                // The answer can get lost before the write, or after it.
+                let how = if db.trouble { db.dice.roll(12) } else { 9 }
+                let fine = if how == 0 { false } else { db.write(records) }
+                if !alive { continue }
+                if how <= 1 { s.books.save_failed(ticket, now) } else if fine { s.saved(fd, ticket) } else { s.stale(fd, ticket) }
+            }
+        }
+    }
+    queue = move left
+}
+
+fn market(seed: u64, every: u64, number: u32) -> rampage.Server<Market> needs { std.sys.Random } fails { std.os.Errno } {
+    let config = rampage.Config { world_size: SIZE, timeout_s: 3 }
+    rampage.Server.new(Market { gold: Map.new(), dice: Dice { d: seed * 7919 + number.to_u64() + 1 }, every }, KEY, number, config)?
+}
+
+priv fn border(mut s: rampage.Server<Market>, back: std.os.Fd, west: bool, door: std.sys.SocketAddr, now: u64, cut: bool) needs { std.sys.Net } {
+    let strip = rampage.Strip { min_x: 0, min_y: 0, max_x: SIZE, max_y: SIZE, dx: if west { -STEP } else { STEP }, dy: 0 }
+    s.show_neighbour(back, door, if west { 2 } else { 1 }, strip, now)
+    let b = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        b.clear()
+        let more = try { let _ = std.sys.Net.recv_from(back, mut b, 2048)?; true } catch { std.sys.IoError { .. } => false }
+        if !more { return }
+        if !cut { let _ = s.hear_neighbour(b, now) }
+    }
+}
+
+fn open_socket() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+fn local(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+}
+
+fn trader(addr: std.sys.SocketAddr, who: u64, now: u64) -> rampage.Client needs { std.sys.Random } fails { std.os.Errno } {
+    let fresh = std.sys.Random.bytes(rampage.GRANT_RANDOM + 8)?
+    let random: [u8; 64] = [0; 64]
+    for i in 0..64u64 { random[i] = fresh[i] }
+    let grant = rampage.Grant.issue(KEY, random, who, rampage.Name.of(std.bytes.of_str("P$who")), if who <= 2 { 1 } else { 2 }, NOW_S + now / 1_000_000_000 + 60)
+    rampage.Client.new(addr, move grant, std.bytes.load_u64_le(fresh, 64))
+}
+
+/// One tick of a player, who logs straight in again whenever they are out.
+fn live(mut c: rampage.Client, sock: std.os.Fd, home: std.sys.SocketAddr, who: u64, quits: bool, now: u64)
+    needs { std.sys.Net, std.sys.Random } fails { std.os.Errno } {
+    if quits { c.leave(sock) }
+    if quits || c.phase == .Over { c = trader(home, who, now)? }
+    c.update(sock, now, rampage.Input {})
+}
+
+/// Runs both servers and their four players. With `trouble`, everything that can go wrong does until
+/// tick 1200. Answers how many times a player heard that a trade went through.
+fn run(seed: u64, trouble: bool) -> u64
+    needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.os.Errno, std.sys.IoError } {
+    let fd1 = open_socket()?
+    defer std.sys.Net.close_quiet(move fd1)
+    let fd2 = open_socket()?
+    defer std.sys.Net.close_quiet(move fd2)
+    let back1 = open_socket()?
+    defer std.sys.Net.close_quiet(move back1)
+    let back2 = open_socket()?
+    defer std.sys.Net.close_quiet(move back2)
+    let sock1 = open_socket()?
+    defer std.sys.Net.close_quiet(move sock1)
+    let sock2 = open_socket()?
+    defer std.sys.Net.close_quiet(move sock2)
+    let sock3 = open_socket()?
+    defer std.sys.Net.close_quiet(move sock3)
+    let sock4 = open_socket()?
+    defer std.sys.Net.close_quiet(move sock4)
+    let socks: Vec<std.sys.SocketAddr> = [local(fd1)?, local(fd2)?]
+    let doors: Vec<std.sys.SocketAddr> = [local(back1)?, local(back2)?]
+    let one = market(seed, 6, 1)?
+    let two = market(seed, 6, 2)?
+    let lives: [u64; 2] = [1, 1]
+    let dice = Dice { d: seed + 77 }
+    let db = Drawer { rows: Map.new(), dice: Dice { d: seed + 5 }, trouble }
+    for c in 1u64..=4 { db.rows.insert(c, (1, purse(START))) }
+    let queue: Vec<Errand> = []
+    if trouble { std.sim.NetCtrl.set_faults(std.sim.NetFaults { drop_one_in: 6, max_jitter_ns: 60_000_000 }) }
+    let people: Vec<rampage.Client> = []
+    let now = std.sim.ClockCtrl.peek_ns()
+    for c in 1u64..=4 { people.push(trader(socks[(c - 1) / 2], c, now)?) }
+    let done: u64 = 0
+    let cut_until: u64 = 0
+    for tick in 1u64..1600 {
+        std.sim.ClockCtrl.advance(TICK_NS)
+        now = std.sim.ClockCtrl.peek_ns()
+        if tick == 1200 {
+            db.trouble = false
+            cut_until = 0
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        }
+        if tick == 1450 { one.game.every = 0; two.game.every = 0 }
+        if trouble && tick < 1200 {
+            if dice.roll(250) == 0 { cut_until = tick + dice.roll(200) }
+            // A crash: nothing of the server is left, except what the database is still working on.
+            if dice.roll(400) == 0 { done += one.game.done; one = market(seed + tick, 6, 1)?; lives[0] += 1 }
+            if dice.roll(400) == 0 { done += two.game.done; two = market(seed + tick, 6, 2)?; lives[1] += 1 }
+        }
+        live(mut people[0], sock1, socks[0], 1, trouble && tick < 1200 && dice.roll(300) == 0, now)?
+        live(mut people[1], sock2, socks[0], 2, trouble && tick < 1200 && dice.roll(300) == 0, now)?
+        live(mut people[2], sock3, socks[1], 3, trouble && tick < 1200 && dice.roll(300) == 0, now)?
+        live(mut people[3], sock4, socks[1], 4, trouble && tick < 1200 && dice.roll(300) == 0, now)?
+        let unix = NOW_S + now / 1_000_000_000
+        one.receive(fd1, now, unix)
+        two.receive(fd2, now, unix)
+        db.serve(mut queue, mut one, 1, lives[0], fd1, now)
+        db.serve(mut queue, mut two, 2, lives[1], fd2, now)
+        // Whatever happens, gold only changes hands.
+        assert db.total() == 4 * START
+        one.tick(fd1, now)
+        two.tick(fd2, now)
+        border(mut one, back1, true, doors[1], now, tick < cut_until)
+        border(mut two, back2, false, doors[0], now, tick < cut_until)
+    }
+    done += one.game.done + two.game.done
+    assert one.game.heard.len() > 0 && (trouble || one.game.parted + two.game.parted == 0)
+    // Quiet now: nobody is left hanging, and what players see is what is stored.
+    for c in 1u64..=4 {
+        let g = if c <= 2 { one.game.of(c) } else { two.game.of(c) }
+        assert (if c <= 2 { one.playing(c) } else { two.playing(c) }) is .Some(_)
+        assert !one.world.is_promised(c) && !two.world.is_promised(c)
+        let (_, data) = db.rows.lookup(c) ?? (0, purse(9999))
+        assert amount(data) == g
+    }
+    // One side closes in the middle of things.
+    one.game.every = 2
+    two.game.every = 2
+    for k in 0..(5 + seed % 13) {
+        std.sim.ClockCtrl.advance(TICK_NS)
+        now = std.sim.ClockCtrl.peek_ns()
+        people[0].update(sock1, now, rampage.Input {})
+        people[1].update(sock2, now, rampage.Input {})
+        people[2].update(sock3, now, rampage.Input {})
+        people[3].update(sock4, now, rampage.Input {})
+        one.receive(fd1, now, NOW_S)
+        two.receive(fd2, now, NOW_S)
+        if k % 3 == 0 { db.serve(mut queue, mut one, 1, lives[0], fd1, now) }
+        db.serve(mut queue, mut two, 2, lives[1], fd2, now)
+        one.tick(fd1, now)
+        two.tick(fd2, now)
+        border(mut one, back1, true, doors[1], now, false)
+        border(mut two, back2, false, doors[0], now, false)
+    }
+    let first_out = seed % 2 == 0
+    for round in 0..2u64 {
+        let west = (round == 0) == first_out
+        if west { one.shut_down(fd1) } else { two.shut_down(fd2) }
+        for _ in 0..6 {
+            if west { db.serve(mut queue, mut one, 1, lives[0], fd1, now) } else { db.serve(mut queue, mut two, 2, lives[1], fd2, now) }
+        }
+        assert if west { one.books.is_settled() } else { two.books.is_settled() }
+        assert db.total() == 4 * START
+    }
+    done
+}
+
+test "players on two servers trade" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live, std.tasks.Tasks.Deterministic,
+    } {
+        let done = run(3, false)?
+        assert done > 100
+    }
+}
+
+test "no crash, loss or broken line copies or loses what two servers trade" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Live, std.tasks.Tasks.Deterministic,
+    } {
+        std.sim.TapeCtrl.seed(seed)
+        let done = run(seed % 1_000_000, true)?
+        assert done > 20
+    }
+}

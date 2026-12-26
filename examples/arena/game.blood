@@ -11,43 +11,12 @@ priv const FULL_HP: u16 = 100
 priv const SPEED: i32 = 250
 priv const REACH: i32 = 2_000
 /// Whoever was in reach on the attacker's screen can't have run further than this since.
-priv const SEARCH: i32 = REACH + SPEED * 10
-priv const DAMAGE: u16 = 5
+pub const SEARCH: i32 = REACH + SPEED * 10
+pub const DAMAGE: u16 = 5
 
 priv const PICK_UP: i32 = 1_500
 /// Ticks until gold that nobody picks up is gone.
 priv const GOLD_LASTS: u32 = 600
-/// How close two players must stand to trade.
-priv const ARMS_LENGTH: i32 = 5_000
-/// Ticks between two asks of one player, so nobody can bury others in them.
-priv const ASK_EVERY: u32 = 20
-
-/// Trading, in lane 0. Whole numbers are little-endian, players are named by entity id, and a message
-/// starts with one of these bytes. From the player:
-/// - 1, other u32: ask someone close by for a trade. Works once a second.
-/// - 2, other u32: accept what they asked.
-/// - 3, gold u64: put this much on the table, instead of what was there.
-/// - 4, revision u64: agree to the table with this revision.
-/// - 5: stop trading, or take back what you asked.
-priv const ASK: u8 = 1
-priv const ACCEPT: u8 = 2
-priv const OFFER: u8 = 3
-priv const CONFIRM: u8 = 4
-priv const CANCEL: u8 = 5
-/// To the player:
-/// - 1, other u32: they ask you for a trade.
-/// - 2, other u32, revision u64, your gold u64, their gold u64, you agreed u8, they agreed u8: the table.
-/// - 3, other u32: the trade is done and stored for good. Zero if they have left since.
-/// - 4, other u32: the trade is off.
-/// - 5, gold u64: what you own now.
-/// - 6, field u32, fields u32: which of the fields in the row this is, the westernmost being 1.
-priv const ASKED: u8 = 1
-priv const TABLE: u8 = 2
-priv const DONE: u8 = 3
-priv const OFF: u8 = 4
-priv const PURSE: u8 = 5
-priv const WHERE: u8 = 6
-
 /// What the arena knows about a character besides their entity.
 @derive(Copy)
 priv struct Player {
@@ -70,6 +39,17 @@ pub struct Arena {
     priv trades: rampage.Trades,
     /// Who has to see their table again. It's sent once a tick, however often it changes.
     priv changed: Set<u64>,
+    /// What players said about trading since the last tick: which entity, and what.
+    priv haggles: Vec<(u32, Vec<u8>)>,
+    priv news: Vec<News>,
+    /// Players on other servers who trade here, and which server that is.
+    priv far: Map<u64, u32>,
+    /// Our players who trade on another server.
+    priv away: Map<u64, Away>,
+    /// What people near the border said, and what to tell the servers next door.
+    priv shouts: Vec<Shout>,
+    priv letters: Vec<(u32, Vec<u8>)>,
+    priv deals: Vec<Deal>,
     /// Gold on the ground, the oldest first.
     priv drops: Vec<Drop>,
     /// What players typed that starts with a slash: who, and what. The main loop passes it on.
@@ -81,7 +61,7 @@ pub struct Arena {
 pub fn Arena.new(seed: u64) -> Arena {
     Arena {
         dice: seed | 1, near: [], players: Map.new(), newcomers: false, trades: rampage.Trades.new(),
-        changed: Set.new(), drops: [], orders: [], row: [],
+        changed: Set.new(), haggles: [], news: [], far: Map.new(), away: Map.new(), shouts: [], letters: [], deals: [], drops: [], orders: [], row: [],
     }
 }
 
@@ -112,7 +92,7 @@ pub fn Arena.populate(mut g: Arena, mut w: rampage.World, count: u64) {
 }
 
 /// How far a voice carries, in millimetres.
-priv const EARSHOT: i32 = 30_000
+pub const EARSHOT: i32 = 30_000
 priv const LONGEST_LINE: u64 = 200
 
 impl rampage.Game for Arena {
@@ -142,45 +122,56 @@ impl rampage.Game for Arena {
         rampage.Entity { kind: PLAYER, hp: FULL_HP, x, y }
     }
 
-    fn save(g: Self, e: rampage.Entity) -> Vec<u8> {
-        if g.row.len() == 0 { return g.belongings(e) }
-        g.row[0].zone.keep(cluster.Character { id: e.character, x: e.x, y: e.y, data: g.belongings(e) })
-    }
+    fn save(g: Self, e: rampage.Entity) -> Vec<u8> { g.record(e, g.gold_of(e.character)) }
 
-    /// Trading, or chat: whoever is in earshot hears it, with the speaker's entity id in front.
+    /// Trading, which waits for `across`, or chat: whoever is in earshot hears it, with the speaker's entity id in front.
     fn message(mut g: Self, mut w: rampage.World, from: u32, lane: u64, bytes: [u8]) {
-        if lane == rampage.LANE_EVENTS { g.haggle(mut w, from, bytes) }
+        if lane == rampage.LANE_EVENTS { g.haggles.push((from, bytes.to_vec())) }
         if lane != rampage.LANE_CHAT || bytes.len() == 0 || bytes.len() > LONGEST_LINE { return }
         let .Some(at) = w.find(from) else { return }
         if bytes[0] == 47 { g.orders.push((w.entities[at].character, bytes.to_vec())); return }
         let line: Vec<u8> = []
         line.push_u32_le(from)
         for b in bytes { line.push(b) }
-        w.tell_near(w.entities[at].x, w.entities[at].y, EARSHOT, rampage.LANE_CHAT, line)
+        let e = w.entities[at]
+        w.tell_near(e.x, e.y, EARSHOT, rampage.LANE_CHAT, line)
+        if g.row.len() > 0 { g.shouts.push(Shout { who: e.character, x: e.x, y: e.y, text: bytes.to_vec() }) }
     }
 
-    fn traded(mut g: Self, mut w: rampage.World, a: u64, b: u64) {
-        // If one of them left meanwhile, the trade is gone from `trades` already.
-        if g.trades.partner(a) == .Some(b) { let _ = g.trades.finish(a) }
-        let x = g.entity_of(a)
-        let y = g.entity_of(b)
-        tell_about(mut w, x, DONE, y)
-        tell_about(mut w, y, DONE, x)
-        g.tell_purse(mut w, a)
-        g.tell_purse(mut w, b)
-    }
+    fn traded(mut g: Self, mut w: rampage.World, a: u64, b: u64) { g.trade_done(mut w, a, b) }
 
     fn left(mut g: Self, mut w: rampage.World, character: u64) {
-        let gone = g.entity_of(character)
-        if g.trades.cancel(character) is .Some(other) { tell_about(mut w, g.entity_of(other), OFF, gone) }
-        // If they had agreed, the gold has changed hands, and `traded` still tells the other.
-        let _ = g.trades.finish(character)
+        g.leave_trade(mut w, character)
         let _ = g.players.remove(character)
     }
 
+    fn across(mut g: Self, mut w: rampage.World, mut b: rampage.Beyond) {
+        for (from, d) in std.mem.take(mut g.haggles) { g.haggle(mut w, b, from, d) }
+        g.strike_across(w, mut b)
+        g.shout_across(mut b)
+        g.show_tables(mut w)
+        g.deliver(mut w, mut b)
+    }
+
+    fn heard(mut g: Self, mut w: rampage.World, mut b: rampage.Beyond, from: u32, bytes: [u8]) { g.listen(mut w, b, from, bytes) }
+
+    fn parted(mut g: Self, mut w: rampage.World, zone: u32) { g.part_trades(mut w, zone) }
+
+    fn after_deal(g: Self, e: rampage.Entity, gives: [u8], gets: [u8]) -> Option<Vec<u8>> {
+        let gold = g.gold_of(e.character)
+        if gold < gold_in(gives) { return .None }
+        .Some(g.record(e, gold - gold_in(gives) + gold_in(gets)))
+    }
+
+    fn dealt(mut g: Self, mut w: rampage.World, character: u64, gives: [u8], gets: [u8]) {
+        let .Some(p) = g.players.lookup(character) else { return }
+        g.players.insert(character, Player { gold: p.gold.saturating_sub(gold_in(gives)) + gold_in(gets), ..p })
+    }
+
+    fn no_deal(mut g: Self, mut w: rampage.World, character: u64, other: u64) { g.trade_off(mut w, character, other) }
+
     fn tick(mut g: Self, mut w: rampage.World) {
         if g.newcomers { g.greet(mut w) }
-        g.show_tables(mut w)
         for i in 0..w.entities.len() {
             let e = w.entities[i]
             if e.kind == WOLF {
@@ -221,13 +212,21 @@ impl rampage.Game for Arena {
 }
 
 /// What we store about a player: where they stand, their health and their gold.
-pub fn Arena.belongings(g: Arena, e: rampage.Entity) -> Vec<u8> {
+pub fn Arena.belongings(g: Arena, e: rampage.Entity) -> Vec<u8> { belongings_with(e, g.gold_of(e.character)) }
+
+priv fn belongings_with(e: rampage.Entity, gold: u64) -> Vec<u8> {
     let d: Vec<u8> = []
     d.push_u32_le(e.x.to_u32())
     d.push_u32_le(e.y.to_u32())
     d.push_u16_le(e.hp)
-    d.push_u64_le(g.gold_of(e.character))
+    d.push_u64_le(gold)
     d
+}
+
+/// The whole record of `e`, had they `gold`.
+priv fn Arena.record(g: Arena, e: rampage.Entity, gold: u64) -> Vec<u8> {
+    if g.row.len() == 0 { return belongings_with(e, gold) }
+    g.row[0].zone.keep(cluster.Character { id: e.character, x: e.x, y: e.y, data: belongings_with(e, gold) })
 }
 
 /// What `belongings` made, from inside a zone's record. The record's position wins, as it says where they
@@ -247,25 +246,8 @@ pub fn Arena.gold_of(g: Arena, character: u64) -> u64 {
     if g.players.lookup(character) is .Some(p) { p.gold } else { 0 }
 }
 
-priv fn Arena.entity_of(g: Arena, character: u64) -> u32 {
-    if g.players.lookup(character) is .Some(p) { p.entity } else { 0 }
-}
-
 priv fn Arena.add_gold(mut g: Arena, character: u64, more: u64) {
     if g.players.lookup(character) is .Some(p) { g.players.insert(character, Player { gold: p.gold + more, ..p }) }
-}
-
-/// Tells `to` one thing about `other`.
-priv fn tell_about(mut w: rampage.World, to: u32, what: u8, other: u32) {
-    let m: Vec<u8> = [what]
-    m.push_u32_le(other)
-    w.tell(to, rampage.LANE_EVENTS, m)
-}
-
-priv fn Arena.tell_purse(g: Arena, mut w: rampage.World, character: u64) {
-    let m: Vec<u8> = [PURSE]
-    m.push_u64_le(g.gold_of(character))
-    w.tell(g.entity_of(character), rampage.LANE_EVENTS, m)
 }
 
 /// Finds the entities of those who just joined, and tells them what they own.
@@ -312,109 +294,7 @@ priv fn Arena.pick_up(mut g: Arena, mut w: rampage.World) {
     g.drops = move still
 }
 
-/// Shows everyone whose table changed what is on it.
-priv fn Arena.show_tables(mut g: Arena, mut w: rampage.World) {
-    for character in std.mem.take(mut g.changed).items_view() {
-        let .Some(t) = g.trades.find(character) else { continue }
-        let first = t.a.character == character
-        let other = if first { t.b.character } else { t.a.character }
-        let mine = if first { gold_in(t.a.offer) } else { gold_in(t.b.offer) }
-        let theirs = if first { gold_in(t.b.offer) } else { gold_in(t.a.offer) }
-        let i_agreed = if first { t.a.confirmed } else { t.b.confirmed }
-        let they_agreed = if first { t.b.confirmed } else { t.a.confirmed }
-        let m: Vec<u8> = [TABLE]
-        m.push_u32_le(g.entity_of(other))
-        m.push_u64_le(t.revision)
-        m.push_u64_le(mine)
-        m.push_u64_le(theirs)
-        m.push(if i_agreed { 1 } else { 0 })
-        m.push(if they_agreed { 1 } else { 0 })
-        w.tell(g.entity_of(character), rampage.LANE_EVENTS, m)
-    }
-}
-
-/// The gold in an offer. Nothing on the table yet is no gold.
-priv fn gold_in(offer: [u8]) -> u64 { if offer.len() == 8 { std.bytes.load_u64_le(offer, 0) } else { 0 } }
-
-priv fn are_close(a: rampage.Entity, b: rampage.Entity) -> bool {
-    let dx = a.x.to_i64() - b.x.to_i64()
-    let dy = a.y.to_i64() - b.y.to_i64()
-    dx * dx + dy * dy <= ARMS_LENGTH.to_i64() * ARMS_LENGTH.to_i64()
-}
-
-/// The character of the player whose entity is `other`, if they stand close to `me`.
-priv fn neighbour(w: rampage.World, me: rampage.Entity, other: u32) -> Option<u64> {
-    let .Some(at) = w.find(other) else { return .None }
-    let e = w.entities[at]
-    if e.character == 0 || e.character == me.character || !are_close(me, e) { .None } else { .Some(e.character) }
-}
-
-/// Handles one trading message. Whatever makes no sense is ignored.
-priv fn Arena.haggle(mut g: Arena, mut w: rampage.World, from: u32, d: [u8]) {
-    let .Some(at) = w.find(from) else { return }
-    let me = w.entities[at]
-    let .Some(p) = g.players.lookup(me.character) else { return }
-    // They haven't been told what they own yet.
-    if d.len() == 0 || p.entity == 0 { return }
-    let what = d[0]
-    if (what == ASK || what == ACCEPT) && d.len() == 5 {
-        let .Some(other) = neighbour(w, me, std.bytes.load_u32_le(d, 1)) else { return }
-        if what == ACCEPT {
-            if g.trades.accept(me.character, other) is .Some(_) { g.table_changed(me.character, other) }
-            return
-        }
-        if p.asked is .Some(then) { if w.tick.wrapping_sub(then) < ASK_EVERY { return } }
-        g.players.insert(me.character, Player { asked: .Some(w.tick), ..p })
-        if g.trades.ask(me.character, other) { tell_about(mut w, g.entity_of(other), ASKED, from) }
-    } else if what == OFFER && d.len() == 9 {
-        if std.bytes.load_u64_le(d, 1) > p.gold { return }
-        if g.trades.offer(me.character, d[1..9]) is .None { return }
-        if g.trades.partner(me.character) is .Some(other) { g.table_changed(me.character, other) }
-    } else if what == CONFIRM && d.len() == 9 {
-        let .Some(other) = g.trades.partner(me.character) else { return }
-        // Walking away is a way to say no.
-        if neighbour(w, me, g.entity_of(other)) is .None { g.call_off(mut w, me.character); return }
-        match g.trades.confirm(me.character, std.bytes.load_u64_le(d, 1)) {
-            .Outdated => {}
-            .Waiting => g.table_changed(me.character, other)
-            .Agreed => {
-                g.table_changed(me.character, other)
-                g.swap(mut w, me.character)
-            }
-        }
-    } else if what == CANCEL && d.len() == 1 {
-        g.call_off(mut w, me.character)
-    }
-}
-
-priv fn Arena.table_changed(mut g: Arena, a: u64, b: u64) {
-    let _ = g.changed.insert(a)
-    let _ = g.changed.insert(b)
-}
-
-priv fn Arena.call_off(mut g: Arena, mut w: rampage.World, character: u64) {
-    let .Some(other) = g.trades.cancel(character) else { return }
-    tell_about(mut w, g.entity_of(character), OFF, g.entity_of(other))
-    tell_about(mut w, g.entity_of(other), OFF, g.entity_of(character))
-}
-
-/// Moves the gold of the agreed trade that `character` is in. Nobody can spend gold in the middle of a
-/// trade, and an offer is never more than its owner has, so both can pay.
-priv fn Arena.swap(mut g: Arena, mut w: rampage.World, character: u64) {
-    let .Some(t) = g.trades.find(character) else { return }
-    let a = t.a.character
-    let b = t.b.character
-    let from_a = gold_in(t.a.offer)
-    let from_b = gold_in(t.b.offer)
-    let .Some(p) = g.players.lookup(a) else { return }
-    let .Some(q) = g.players.lookup(b) else { return }
-    g.players.insert(a, Player { gold: p.gold - from_a + from_b, ..p })
-    g.players.insert(b, Player { gold: q.gold - from_b + from_a, ..q })
-    // From here on, neither is saved without the other.
-    w.traded(p.entity, q.entity)
-}
-
-priv fn in_reach(e: rampage.Entity, at: (i32, i32)) -> bool {
+pub fn in_reach(e: rampage.Entity, at: (i32, i32)) -> bool {
     let (x, y) = at
     let dx = e.x.to_i64() - x.to_i64()
     let dy = e.y.to_i64() - y.to_i64()

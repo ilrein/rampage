@@ -5,8 +5,8 @@ An experimental server framework for massively multiplayer online role-playing g
 
 ![Two browsers side by side. Ada plays on server 1 and Bram on server 2, a few metres apart. They whisper and share a guild chat.](docs/two-servers.png)
 
-*One world on two servers. Ada and Bram play on different game servers. They see each other, whisper, share
-a guild, and can walk over through the blue light.*
+*One world on two servers. Ada and Bram play on different game servers. They see each other, talk, fight, trade,
+share a guild, and can walk over through the blue light.*
 
 You write the rules of the game. Rampage runs the world at a fixed tick, logs players in, encrypts
 their traffic, sends each of them only what is near them, delivers chat, and saves their characters.
@@ -161,8 +161,11 @@ blood run --release zones.walker.main
 - **More than one server.** A world can be split into zones, each run by its own process. A player's last save is
   stored before the next server lets them in, so a character is never in two places.
 - **No walls between servers.** Neighbouring servers show each other who is near the border, every tick, so players see
-  across it. Someone who walks over keeps walking on everyone's screen. What you see over there is only a picture: a
-  game's rules can't touch what another server owns.
+  across it. Someone who walks over keeps walking on everyone's screen. What you see over there is only a picture. To
+  hit a wolf there, or to be heard, your server tells the other one, and that one decides what happens to its own.
+- **Trades across servers are all or nothing too.** One server lends the other its player's record, and that one stores
+  both in one transaction. If it dies on the way, the lender tries to write its record itself. The database lets
+  only one of them win, and that settles whether the trade happened. Players wait a moment, but no coin is copied or lost.
 - **Friends across servers.** One small server, the hall, knows who is online where and keeps the guilds. The game
   servers log in to it like players do, so those lines are encrypted and guaranteed too. A message for someone who is
   just walking from one server to the next waits until they arrive. If the hall goes down, the game goes on without
@@ -175,7 +178,8 @@ blood run --release zones.walker.main
 The tests run the real server and real clients on Blood's simulated network and clock, dropping up to one
 packet in three and delaying the rest by up to 120 ms. In one of them, two players keep crossing between two servers while
 they whisper, and every line has to arrive exactly once. In another, someone watches a player cross to and fro, and must
-never see them vanish, double or jump. Two more try every order in which saves, crashes and
+never see them vanish, double or jump. In a third, players on two servers trade while servers crash, the line between
+them breaks and the database fails, and the gold in the database must add up after every write. Two more try every order in which saves, crashes and
 handoffs of a character can happen in a small model of two zones, and play long random games of trades, handoffs and
 crashes, checking after every step that no coin was copied or lost.
 
@@ -212,8 +216,6 @@ of them weren't in the game at the end.
 
 ## What's next
 
-- **Reaching across the border.** You see people on the other side, but you can't fight or trade with them, or hear
-  them talk, until you cross.
 - **More that spans servers:** parties, friend lists, auctions.
 - **Interest by importance:** update a party member or a target more often than a passer-by.
 - **Bigger tests**, over the real internet and with bots on other machines.

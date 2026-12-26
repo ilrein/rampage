@@ -4,11 +4,12 @@ namespace arena.tests
 priv struct Field {
     g: arena.Arena,
     w: rampage.World,
+    b: rampage.Beyond,
 }
 
 /// A field with players 1 to `count` a metre apart, each owning 100 gold.
 priv fn Field.new(count: u64) -> Field {
-    let f = Field { g: arena.Arena.new(1), w: rampage.World.new(1_000_000, 100_000) }
+    let f = Field { g: arena.Arena.new(1), w: rampage.World.new(1_000_000, 100_000), b: rampage.Beyond.new([7; 32], 1_000_000, 100_000) }
     for c in 1..=count {
         let e = f.g.join(f.w, c, .Some(record(500_000 + c.to_i32() * 1000, 500_000, 100)))
         let _ = f.w.spawn(rampage.Entity { character: c, ..e })
@@ -31,6 +32,7 @@ priv fn record(x: i32, y: i32, gold: u64) -> Vec<u8> {
 priv fn Field.step(mut f: Field) {
     f.w.tick += 1
     f.g.tick(mut f.w)
+    f.g.across(mut f.w, mut f.b)
     f.w.reindex()
 }
 
@@ -45,6 +47,7 @@ priv fn Field.place(mut f: Field, character: u64, x: i32) {
 
 priv fn Field.says(mut f: Field, character: u64, bytes: [u8]) {
     f.g.message(mut f.w, f.at(character).id, rampage.LANE_EVENTS, bytes)
+    f.g.across(mut f.w, mut f.b)
 }
 
 priv fn about(what: u8, id: u32) -> Vec<u8> {
